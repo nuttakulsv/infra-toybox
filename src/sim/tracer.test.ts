@@ -28,8 +28,8 @@ test('tracer mean agrees with the fluid model', () => {
 
 test('tail at scale: fanning out to 50 shards makes the median as slow as one call at p99', () => {
   // a pool big enough for all 50 at once: this is about waiting for the slowest, not about the pool
-  const one = graph([['u', 'users', { rps: 100 }], ['api', 'go', { parallel: true, dbPool: 50 }], ['shard', 'elasticsearch', { shards: 50 }]], [['u', 'api'], ['api', 'shard', 1]]);
-  const fan = graph([['u', 'users', { rps: 100 }], ['api', 'go', { parallel: true, dbPool: 50 }], ['shard', 'elasticsearch', { shards: 50 }]], [['u', 'api'], ['api', 'shard', 50]]);
+  const one = graph([['u', 'users', { rps: 100 }], ['api', 'go', { parallel: true, dbPool: 50 }], ['shard', 'mongodb', { shards: 50 }]], [['u', 'api'], ['api', 'shard', 1]]);
+  const fan = graph([['u', 'users', { rps: 100 }], ['api', 'go', { parallel: true, dbPool: 50 }], ['shard', 'mongodb', { shards: 50 }]], [['u', 'api'], ['api', 'shard', 50]]);
   const t1 = traceTail(one, simulate(one))!;
   const t50 = traceTail(fan, simulate(fan))!;
   assert.ok(t50.p50 > t1.p50 * 1.8, `fan-out p50 ${t50.p50.toFixed(2)} vs single p50 ${t1.p50.toFixed(2)}`);
@@ -68,7 +68,7 @@ test('same state, same answer; traces start at the client', () => {
 
 test('placement: a call across regions pays the region round trip, across AZs about a millisecond', () => {
   const build = (where: 'same' | 'az' | 'region') => {
-    const g = graph([['u', 'users', { rps: 100 }], ['app', 'go', { dbPool: 10 }], ['db', 'postgres']], [['u', 'app'], ['app', 'db', 2]]);
+    const g = graph([['u', 'users', { rps: 100 }], ['app', 'go', { dbPool: 10, reuseConns: true }], ['db', 'postgres']], [['u', 'app'], ['app', 'db', 2]]);
     const scope = where === 'region' ? 'region' : 'az';
     g.nodes.push({ id: 'z1', data: newNodeData('zone', 'z1', { scope, rttMs: 70 }) }, { id: 'z2', data: newNodeData('zone', 'z2', { scope, rttMs: 70 }) });
     g.nodes.find((x) => x.id === 'app')!.parentId = 'z1';

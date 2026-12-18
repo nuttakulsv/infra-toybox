@@ -121,6 +121,18 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     const ownTime = (tp: TailParams) => {
       const parts: Partial<Record<SpanPart, number>> = {};
       if (tp.baseMs > 0) parts.net = tp.baseMs;
+      const sc = tp.scatter;
+      if (sc) {
+        // Elasticsearch: each shard request queues on its node, then runs; a search waits for the slowest
+        const shard = (ms: number) => waitIn(tp) + lognormal(ms, tp.cv);
+        const slowest = (ms: number, k: number) => {
+          let m = 0;
+          for (let i = 0; i < Math.floor(k) + (r() < k - Math.floor(k) ? 1 : 0); i++) m = Math.max(m, shard(ms));
+          return m;
+        };
+        parts.work = r() < sc.share ? slowest(sc.searchMs, sc.k) : shard(sc.indexMs) + slowest(sc.indexMs, sc.replicas);
+        return { parts, total: (parts.net ?? 0) + parts.work };
+      }
       if (tp.waitMs > 0) {
         const pw = erlangC(tp.c, tp.rho);
         if (tp.rho >= 1) parts.queue = tp.waitMs * 0.5 - Math.log(1 - r()) * tp.waitMs * 0.5; // saturated: at least half the cap, then a tail (as mix.ts assumes)

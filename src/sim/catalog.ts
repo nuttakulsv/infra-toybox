@@ -95,6 +95,7 @@ export const FIELDS: Record<string, Field> = {
   waitMs: { label: 'Fixed wait', type: 'number', min: 0, step: 1, unit: 'ms', help: 'sleeps, slow disk, anything that waits without CPU' },
   blockMs: { label: 'Blocks the event loop', type: 'number', min: 0, max: 600000, step: 1, unit: 'ms', help: 'time.sleep, readFileSync or execSync inside an async handler: the loop runs nothing else meanwhile, though the CPU sits idle (a sync HTTP or DB client in Python async code: set Handlers instead)', show: (d) => RUNTIMES[d.runtime as string]?.model === 'event-loop' },
   dbPool: { label: 'DB pool size', type: 'number', min: 0, max: 1000, step: 1, help: "connections per worker process. 0 = no cap (Go's database/sql default): one per query in flight until max_connections refuses more. A process serving one request at a time (php-fpm, gunicorn sync) uses one" },
+  reuseConns: { label: 'Reuse DB connections', type: 'toggle', show: (d) => ['django', 'laravel', 'go'].includes(String(d.runtime)), help: "Off is the framework default: Django (CONN_MAX_AGE = 0) and php-fpm connect on every request, Go's database/sql keeps only 2 idle connections per pool. On: CONN_MAX_AGE = 60, persistent PDO, SetMaxIdleConns = pool size" },
   parallel: { label: 'Call dependencies in parallel', type: 'toggle', help: 'Promise.all / errgroup: latency = slowest call instead of the sum' },
   retries: { label: 'Retries on failure', type: 'number', min: 0, max: 5, step: 1, help: 'each retry multiplies load on a struggling dependency' },
   timeoutMs: { label: 'Request timeout', type: 'number', min: 100, step: 100, unit: 'ms' },
@@ -119,11 +120,11 @@ export const FIELDS: Record<string, Field> = {
   rateLimit: { label: 'Rate limit', type: 'number', min: 0, step: 100, unit: 'rps', help: '0 = off. Extra requests get 429.' },
   hitRate: { label: 'Hit rate', type: 'number', min: 0, max: 1, step: 0.05 },
   opsPerCore: { label: 'Ops per core', type: 'number', min: 1, step: 1000, unit: 'ops/s' },
-  queryMs: { label: 'CPU per query', type: 'number', min: 0.01, step: 0.05, unit: 'ms', help: 'simple indexed query; joins/aggregates cost 10-100x' },
+  queryMs: { label: 'CPU per query', type: 'number', min: 0.01, step: 0.05, unit: 'ms', help: 'simple indexed query; joins/aggregates cost 10-100x. Elasticsearch: one search over the whole index, split across its shards' },
   maxConnections: { label: 'max_connections', type: 'number', min: 1, step: 10 },
-  readReplicas: { label: 'Read replicas', type: 'number', min: 0, max: 15, step: 1, show: (d) => d.kind !== 'cassandra' },
-  shards: { label: 'Shards / nodes', type: 'number', min: 1, max: 256, step: 1, help: 'Cassandra: nodes in the ring (every write goes to 3 of them)' },
-  readRatio: { label: 'Read ratio', type: 'number', min: 0, max: 1, step: 0.05, help: 'share of queries that read. With a primary, writes cost ~3x and always hit it; Cassandra has none, and a write is a cheap log append on each replica' },
+  readReplicas: { label: 'Read replicas', type: 'number', min: 0, max: 15, step: 1, show: (d) => d.kind !== 'cassandra', help: 'Elasticsearch: copies of each shard; each serves searches and indexes every document again' },
+  shards: { label: 'Shards / nodes', type: 'number', min: 1, max: 256, step: 1, help: 'Cassandra: nodes in the ring (every write goes to 3 of them). Elasticsearch: primary shards, and every search asks all of them' },
+  readRatio: { label: 'Read ratio', type: 'number', min: 0, max: 1, step: 0.05, help: 'share of queries that read. With a primary, writes cost ~3x and always hit it; Cassandra has none, and a write is a cheap log append on each replica. Elasticsearch: share that are searches' },
   workingSetGB: { label: 'Hot data size', type: 'number', min: 0, step: 1, unit: 'GB', help: 'if it does not fit in RAM, queries go to disk' },
   perInstance: { label: 'Throughput per broker', type: 'number', min: 1, step: 1000, unit: 'msg/s' },
   fanout: { label: 'Fan-out (pub/sub)', type: 'toggle', help: 'on: every consumer gets every message. off: consumers share the work' },
@@ -190,7 +191,7 @@ export type Kind = {
   defaults: Record<string, Value>;
 };
 
-const svcFields = ['runtime', 'handlers', 'concurrency', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'blockMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
+const svcFields = ['runtime', 'handlers', 'concurrency', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'blockMs', 'dbPool', 'reuseConns', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
 const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   runtime,
   replicas: 2,
@@ -203,6 +204,7 @@ const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   blockMs: 0,
   handlers: 'async',
   dbPool: runtime === 'go' ? 0 : runtime === 'dotnet' ? 100 : 10, // database/sql: unlimited, Npgsql: 100, Hikari/pg/sqlx: 10
+  reuseConns: false,
   parallel: false,
   retries: 0,
   timeoutMs: 10000,

@@ -137,7 +137,7 @@ test('calls past the deadline are counted as work too', () => {
 });
 
 test('a connection pool and its database settle instead of oscillating', () => {
-  const g = graph([['u', 'users', { rps: 1000 }], ['app', 'go', { replicas: 1, vCPU: 4, dbPool: 10 }], ['db', 'postgres', { vCPU: 1, queryMs: 1, latencyMs: 1, readRatio: 1 }]], [['u', 'app'], ['app', 'db']]);
+  const g = graph([['u', 'users', { rps: 1000 }], ['app', 'go', { replicas: 1, vCPU: 4, dbPool: 10, reuseConns: true }], ['db', 'postgres', { vCPU: 1, queryMs: 1, latencyMs: 1, readRatio: 1 }]], [['u', 'app'], ['app', 'db']]);
   const r = simulate(g);
   // the pool's own equilibrium: 10 connections × 1000 / (1 ms network + 1 ms query + queueing) ≈ 900 queries/s
   assert.ok(r.nodes.db.in > 850 && r.nodes.db.in < 950, `db ${r.nodes.db.in}`);
@@ -641,7 +641,7 @@ test('a process that serves one request at a time holds one connection, whatever
 });
 
 test("Go's database/sql has no pool cap by default: CPU, not a pool of 10, limits it", () => {
-  const r = simulate(graph([['u', 'users', { rps: 1500 }], ['api', 'go'], ['db', 'postgres']], [['u', 'api'], ['api', 'db', 3]]));
+  const r = simulate(graph([['u', 'users', { rps: 1500 }], ['api', 'go', { reuseConns: true }], ['db', 'postgres']], [['u', 'api'], ['api', 'db', 3]]));
   assert.equal(r.nodes.api.limit, 'cpu');
   assert.equal(r.total.errorRate, 0);
 });
@@ -776,4 +776,32 @@ test('a machine out of memory: the kernel kills the biggest process, one pod at 
     assert.ok((r.nodes.api.replicas ?? 4) < 4);
     assert.ok(r.nodes.api.notes.some((x) => /OOM killer/.test(x)));
   } else assert.fail(`the design should overfill the host (${r.groups.h.mem} MB)`);
+});
+
+test('Elasticsearch: a search goes to every shard and waits for the slowest; replicas add search throughput, not write throughput', () => {
+  const es = (x: Record<string, number>) => graph([['u', 'users', { rps: 300 }], ['api', 'go', { dbPool: 64, replicas: 3 }], ['es', 'elasticsearch', { vCPU: 2, queryMs: 1, ...x }]], [['u', 'api'], ['api', 'es']]);
+  const cap = (x: Record<string, number>) => simulate(es(x)).nodes.es.capacity;
+  assert.ok(cap({ shards: 3, readReplicas: 2 }) > 2.5 * cap({ shards: 3 }), 'searches spread over every copy');
+  assert.ok(Math.abs(cap({ shards: 3, readReplicas: 2, readRatio: 0 }) / cap({ shards: 3, readRatio: 0 }) - 1) < 0.01, 'every copy indexes every document again');
+  const many = simulate(es({ shards: 30 }));
+  assert.ok(many.nodes.es.notes.some((x) => /per-shard overhead/.test(x)), 'tiny shards: most of a search is fixed cost');
+  const g = es({ shards: 10, queryMs: 5 });
+  const r = simulate(g);
+  const t = traceTail(g, r, { n: 6000 })!;
+  assert.ok(Math.abs(t.mean - r.nodes.u.latency) / r.nodes.u.latency < 0.08, `tracer ${t.mean} vs fluid ${r.nodes.u.latency}`);
+  assert.ok(r.nodes.es.latency > 3 + 0.5 + 0.5 + 0.1, 'the slowest of 10 shards is slower than an average one');
+});
+
+test('opening connections: Django and php-fpm connect per request, Go reconnects past 2 idle, and Postgres forks for each', () => {
+  const mk = (rt: string, x: Record<string, Value>, rps: number) => graph([['u', 'users', { rps }], ['api', rt, x], ['db', 'postgres']], [['u', 'api'], ['api', 'db', 3]]);
+  const per = simulate(mk('django', { replicas: 4 }, 200));
+  const kept = simulate(mk('django', { replicas: 4, reuseConns: true }, 200));
+  assert.ok(per.nodes.api.latency - kept.nodes.api.latency > 2, 'three round trips and a fork before the first query');
+  assert.ok((per.nodes.db.cpu ?? 0) > 2 * (kept.nodes.db.cpu ?? 0), 'a backend forked for every request');
+  assert.ok(per.nodes.db.notes.some((x) => /forks a backend/.test(x)));
+  const quiet = simulate(mk('go', {}, 100));
+  assert.ok(!quiet.nodes.api.notes.some((x) => /idle connections/.test(x)), 'under 2 in flight per pod, the idle ones are enough');
+  const busy = simulate(mk('go', {}, 4000));
+  const note = busy.nodes.api.notes.find((x) => /idle connections/.test(x));
+  assert.ok(note && /\b3[0-3]%/.test(note), `about 1 query in 3 opens a connection: ${note}`);
 });

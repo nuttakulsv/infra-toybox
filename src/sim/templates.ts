@@ -105,8 +105,8 @@ export const TEMPLATES: Template[] = [
         box('k8s-cluster', 'k8s-cluster', 520, 0, 600, 830),
         toy('ingress', 'ingress', 40, 350, {}, 'k8s-cluster'),
         box('node-a', 'k8s-node', 280, 50, 280, 350, {}, 'k8s-cluster'),
-        toy('auth-api', 'go', 40, 50, {}, 'node-a'),
-        toy('catalog-api', 'go', 40, 190, {}, 'node-a'),
+        toy('auth-api', 'go', 40, 50, { reuseConns: true }, 'node-a'),
+        toy('catalog-api', 'go', 40, 190, { reuseConns: true }, 'node-a'),
         box('node-b', 'k8s-node', 280, 440, 280, 350, {}, 'k8s-cluster'),
         toy('orders-api', 'nestjs', 40, 50, {}, 'node-b'),
         toy('payments-api', 'spring', 40, 190, {}, 'node-b'),
@@ -152,7 +152,7 @@ export const TEMPLATES: Template[] = [
         toy('nestjs-db', 'postgres', 1000, 80),
         toy('users-b', 'users', 0, 340, { rps: 1500 }),
         toy('nginx-b', 'nginx', 300, 340),
-        toy('go-api', 'go', 650, 340, { replicas: 2, vCPU: 1 }),
+        toy('go-api', 'go', 650, 340, { reuseConns: true, replicas: 2, vCPU: 1 }),
         toy('go-db', 'postgres', 1000, 340),
       ],
       edges: [
@@ -173,7 +173,7 @@ export const TEMPLATES: Template[] = [
     build: () => ({
       nodes: [
         toy('users', 'users', 0, 240, { rps: 300 }),
-        toy('events-api', 'go', 300, 240),
+        toy('events-api', 'go', 300, 240, { reuseConns: true }),
         toy('events', 'kafka', 650, 240, { fanout: true, partitions: 64 }), // enough for the slow email consumer group
         toy('email-worker', 'worker', 980, 60, { replicas: 2, concurrency: 40 }),
         toy('analytics-worker', 'worker', 980, 240, { replicas: 2 }),
@@ -236,7 +236,7 @@ export const TEMPLATES: Template[] = [
         toy('answer-cache', 'redis', 650, 50, { hitRate: 0.45 }),
         toy('app-db', 'postgres', 650, 230),
         toy('ai-jobs', 'sqs', 650, 410, { pullLimit: 45 }), // a queue only buffers: the worker is held under the LLM quota
-        toy('ai-worker', 'worker', 980, 410, { runtime: 'go', concurrency: 120 }), // each job waits seconds on the LLM
+        toy('ai-worker', 'worker', 980, 410, { reuseConns: true, runtime: 'go', concurrency: 120 }), // each job waits seconds on the LLM
         toy('llm-api', 'llm', 1320, 50, { rateLimit: 50 }),
       ],
       edges: [
@@ -260,10 +260,10 @@ export const TEMPLATES: Template[] = [
         toy('load-balancer', 'alb', 300, 310),
         box('zone-a', 'zone', 650, 40, 360, 300),
         box('node-a', 'k8s-node', 40, 50, 280, 210, { vCPU: 3, ramGB: 8 }, 'zone-a'),
-        toy('orders-api-a', 'go', 40, 50, { replicas: 3 }, 'node-a'),
+        toy('orders-api-a', 'go', 40, 50, { reuseConns: true, replicas: 3 }, 'node-a'),
         box('zone-b', 'zone', 650, 380, 360, 300),
         box('node-b', 'k8s-node', 40, 50, 280, 210, { vCPU: 3, ramGB: 8 }, 'zone-b'),
-        toy('orders-api-b', 'go', 40, 50, { replicas: 3 }, 'node-b'),
+        toy('orders-api-b', 'go', 40, 50, { reuseConns: true, replicas: 3 }, 'node-b'),
         toy('orders-db', 'postgres', 1100, 310),
       ],
       edges: [
@@ -285,7 +285,7 @@ export const TEMPLATES: Template[] = [
         toy('users', 'users', 0, 100, { rps: 2000 }),
         toy('nginx', 'nginx', 300, 100),
         toy('checkout-api', 'nestjs', 650, 100, { retries: 3, replicas: 4, workers: 2, vCPU: 2 }),
-        toy('inventory-api', 'go', 980, 100, { replicas: 1, vCPU: 0.5 }),
+        toy('inventory-api', 'go', 980, 100, { reuseConns: true, replicas: 1, vCPU: 0.5 }),
         toy('inventory-db', 'postgres', 1310, 100),
       ],
       edges: [
@@ -327,7 +327,7 @@ export const TEMPLATES: Template[] = [
         box('node-1', 'k8s-node', 300, 0, 420, 700, { vCPU: 64, ramGB: 256 }),
         toy('login-api', 'nestjs', 60, 50, { vCPU: 8, workers: 1, cryptoMs: 260 }, 'node-1'),
         toy('catalog-api', 'spring', 60, 210, { vCPU: 1, ramGB: 1, cacheMB: 90 }, 'node-1'),
-        toy('search-api', 'go', 60, 370, { vCPU: 2, cpuAware: false, cacheMB: 300, allocKB: 200 }, 'node-1'),
+        toy('search-api', 'go', 60, 370, { reuseConns: true, vCPU: 2, cpuAware: false, cacheMB: 300, allocKB: 200 }, 'node-1'),
         toy('orders-api', 'dotnet', 60, 530, { vCPU: 2, waitMs: 20, syncOverAsync: true }, 'node-1'),
         toy('app-db', 'postgres', 900, 300, { vCPU: 8, ramGB: 32, maxConnections: 400 }),
       ],
@@ -347,16 +347,16 @@ export const TEMPLATES: Template[] = [
     id: 'tail-at-scale',
     emoji: '🎯',
     title: 'Tail at scale',
-    lesson: 'Each shard is quick most of the time, but a page waits for the slowest of 30. Compare p50 and p99 in ⏱️ Latency, then drop the fan-out to 3.',
+    lesson: 'The API asks all 30 database shards at once and waits for the slowest: each is quick most of the time, but one of 30 is often not. Compare p50 and p99 in ⏱️ Latency, then drop the fan-out to 3.',
     build: () => ({
       nodes: [
         toy('users', 'users', 0, 100, { rps: 300 }),
-        toy('search-api', 'go', 320, 100, { parallel: true, replicas: 3, dbPool: 64 }),
-        toy('shards', 'elasticsearch', 680, 100, { shards: 30, queryMs: 1, vCPU: 2 }),
+        toy('search-api', 'go', 320, 100, { reuseConns: true, parallel: true, replicas: 3, dbPool: 64 }),
+        toy('shards', 'postgres', 680, 100, { shards: 30, queryMs: 1, vCPU: 2 }),
       ],
       edges: [
         edge('users', 'search-api'),
-        edge('search-api', 'shards', 30), // scatter-gather: one query per shard
+        edge('search-api', 'shards', 30), // scatter-gather done by the app: one query per shard
       ],
     }),
   },

@@ -76,6 +76,9 @@ export type RuntimeStats = {
 export type TailParams = {
   causes?: { p: number; why: string }[]; // what the failures are, roughly in proportion
   baseMs: number;   // fixed latency: network/base latency plus fixed waits
+  // Elasticsearch: a search (share of requests) runs on k shards at once and waits for the slowest; indexing
+  // runs on the primary, then on every replica at once. Each shard request queues on its own node.
+  scatter?: { share: number; k: number; searchMs: number; indexMs: number; replicas: number };
   svcMs: number;    // mean service (CPU) time per request
   cv: number;       // service-time variability (lognormal coefficient of variation)
   c: number;        // servers per queue (cores per pod, vCPU per instance)
@@ -103,6 +106,16 @@ const ITERATIONS = 60;
 const CALL_CPU_MS = 0.05; // Go-equivalent CPU per outgoing call (driver, serialization)
 const CFS_PERIOD_MS = 100;
 const NODE_NOT_READY_SEC = 40; // node-monitor-grace-period
+// opening a database connection: TCP, startup and auth take ~3 round trips, then Postgres forks a backend
+// process for it (MySQL hands it a thread, far cheaper)
+const CONNECT_RTT = 3;
+// database/sql with 2 idle slots: once a pod has more than 2 queries in flight now and then, its idle count
+// wanders between 0 and 2 as queries take and return connections (a walk with two walls), so about 1 query
+// in 3 finds none idle and opens one, while returns that find 2 idle close theirs
+const goChurn = (inflight: number) => (1 - Math.exp(-inflight) * (1 + inflight + (inflight * inflight) / 2)) / 3;
+const CONNECT_CPU_MS: Record<string, number> = { postgres: 1.5, mysql: 0.2 };
+const SHARD_MS = 0.5; // a search's fixed cost on each shard (parse, per-segment setup, merging its top hits)
+const INDEX_MS = 1; // indexing one document on one copy (analysis, translog fsync)
 const NO_ANSWER_MS = 127000; // a connect to a dead host: Linux retries the SYN 6 times (tcp_syn_retries) before giving up
 const DRAIN_SEC = 1; // consumers with spare capacity work a backlog down over about this long
 
@@ -433,11 +446,17 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const lazyRoom = new Map<string, { room: number; want: number; budget: number; idleFixed: number }>();
   const lazyMine = new Map<string, number>(); // service>db -> connections in flight
   const poolCallers = new Map<string, string[]>();
+  // new connections: Django (CONN_MAX_AGE = 0) and php-fpm connect on every request; Go's database/sql keeps
+  // only 2 idle connections per pool and closes the rest as they come back, so busy pods keep reconnecting
+  const connects = new Map<string, { perReq: number; ms: number; inflight: number; db: string }[]>(); // per service
+  const connectRate = new Map<string, number>(); // per database: new connections a second
   for (const x of g.nodes) {
     if (role(x.id) !== 'database' || x.data.managed) continue;
     poolCallers.set(x.id, [...new Set(edges.filter((e) => e.target === x.id && role(e.source) === 'service' && calls(e) > 0).map((e) => e.source))]);
   }
   const sharePools = (it: number) => {
+    connects.clear();
+    connectRate.clear();
     for (const [db, callers] of poolCallers) {
       const x = byId.get(db)!;
       let fixed = 0;
@@ -450,6 +469,15 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const answer = n(x.data, 'latencyMs', 1) + (queueOf.get(db)?.sMs ?? n(x.data, 'queryMs', 0.2));
         // (from the queries it tries to send, so a pool that gets refused still shows what it wanted)
         const busy = link ? (S[id].in * link.calls * (answer + hop.get(link.edges[0])!)) / 1000 : 0;
+        const cd = byId.get(id)!.data;
+        if (link && it >= 3 && CONNECT_CPU_MS[String(x.data.kind)] !== undefined && !cd.reuseConns) {
+          const inflight = busy / Math.max(1e-9, svcProcs(id));
+          const perReq = cd.runtime === 'django' || cd.runtime === 'laravel' ? Math.min(1, link.calls) : cd.runtime === 'go' ? link.calls * goChurn(inflight) : 0;
+          if (perReq > 0.01 * link.calls) {
+            connects.set(id, [...(connects.get(id) ?? []), { perReq, ms: CONNECT_RTT * (n(x.data, 'latencyMs', 1) + hop.get(link.edges[0])!), inflight, db }]);
+            connectRate.set(db, (connectRate.get(db) ?? 0) + S[id].in * perReq);
+          }
+        }
         if (eagerPool(id)) {
           fixed += svcPoolSlots(id);
           fixedBusy += busy;
@@ -518,6 +546,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const redeliver = new Map<string, number>(); // work queue: share of deliveries that fail, damped
   const ownMs = new Map<string, number>();
   const workShape = new Map<string, { sMs: number; cv: number; poolMs: number; stretch: number }>(); // service time and its variability
+  const scatterOf = new Map<string, NonNullable<TailParams['scatter']>>();
   const svcInfo = new Map<string, { sMs: number; holdMs: number; timeoutMs: number; newShare: number; badRate: number }>();
   type Lanes = { c: number; holdMs: number; share: number; db?: string; fail?: number; per?: number }; // per: waits a request pays
   const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: Lanes; slot?: Lanes; quotaMs?: number; blockMs?: number }>();
@@ -668,7 +697,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // the moment it came back, so judge it by the load it was offered.
         const lamLoad = lamIn > 0 ? lamIn : (offered.get(id) ?? 0);
         if (lamIn > 0) offered.set(id, lamIn);
-        const holdEst = appMs + n(d, 'waitMs') + depMs + (onPool ? crypto : 0);
+        const connMs = (connects.get(id) ?? []).reduce((a, c) => a + c.perReq * c.ms, 0); // handshakes before queries
+        const holdEst = appMs + n(d, 'waitMs') + connMs + depMs + (onPool ? crypto : 0);
         const hostId = hostOf.get(id);
         const hostCores = hostId ? Math.max(1, Math.ceil(n(byId.get(hostId)!.data, 'vCPU', 16))) : 16;
         const memCap = n(d, 'ramGB', 1) * 1024;
@@ -794,7 +824,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         else if (!rt.allCores) tighten(loopCap(appMs + rv.gcCpuMs), block > appMs - block ? 'blocked-loop' : 'cpu');
         // slots are held through the queries, at the database wait solved above (last pass's wait would
         // make slots and database chase each other)
-        const holdMs = Math.max(sMs, sMs + n(d, 'waitMs') + depMs + (onPool ? crypto : 0) + dbShiftMs);
+        const holdMs = Math.max(sMs, sMs + n(d, 'waitMs') + connMs + depMs + (onPool ? crypto : 0) + dbShiftMs);
         // request slots, connection and libuv pools are queues of their own: requests wait there for a
         // thread held through every wait, not in front of the CPU
         muQueue = mu;
@@ -902,6 +932,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           // Cassandra has no primary: any node coordinates, a write goes to RF replicas as a commit-log append
           // plus a memtable insert (cheaper than a read), a QUORUM read asks a majority and may merge SSTables
           const leaderless = d.kind === 'cassandra';
+          const search = d.kind === 'elasticsearch';
+          // CPU spent setting up new connections, per query (on the primary, where the app connects)
+          const forkMs = lamIn > 0 ? ((connectRate.get(id) ?? 0) * (CONNECT_CPU_MS[String(d.kind)] ?? 0)) / lamIn : 0;
           const nodes = shards * (1 + R);
           const rf = Math.min(3, nodes);
           const clusterWork = rr * (Math.floor(rf / 2) + 1) + (1 - rr) * 0.4 * rf;
@@ -910,20 +943,37 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           servers = n(d, 'vCPU', 1);
           queues = (1 + R) * shards;
           cv = ondisk ? 1.2 : 0.8; // disk reads and the odd slow plan make databases spiky
-          tighten(((leaderless ? 1 : shards) * perNode) / Math.max(primaryLoad, replicaLoad), ondisk ? 'disk' : 'cpu'); // (leaderless load is already per node)
+          // Elasticsearch: a search goes to every shard (one copy of each) and each pays a fixed cost plus its
+          // slice of the data; a document is indexed on its primary, then again on every replica
+          const searchMs = SHARD_MS + sMs / shards;
+          const indexMs = INDEX_MS * (ondisk ? 4 : 1);
+          const esWork = rr * shards * searchMs + (1 - rr) * (1 + R) * indexMs; // CPU ms per request, whole cluster
+          if (search) {
+            sMs = esWork / (rr * shards + (1 - rr) * (1 + R)); // one shard request, on one node
+            scatterOf.set(id, { share: rr, k: shards, searchMs, indexMs, replicas: R });
+            tighten((nodes * n(d, 'vCPU', 1) * 1000 * cont) / esWork, ondisk ? 'disk' : 'cpu');
+          } else tighten(((leaderless ? 1 : shards) * perNode) / Math.max(primaryLoad + forkMs / sMs, replicaLoad), ondisk ? 'disk' : 'cpu'); // (leaderless load is already per node)
           const lzr = lazyRoom.get(id);
           // connections that can carry a query: max_connections less the superuser slots and the idle part of
           // the fixed pools (idle or not, each one is a backend process that counts)
           const maxConn = lzr ? Math.max(1, lzr.budget - lzr.idleFixed) : connBudget(d);
           tighten((maxConn * 1000) / (n(d, 'latencyMs', 1) + sMs), 'max-connections');
-          st.cpu = leaderless ? Math.min((lamIn * sMs * clusterWork) / 1000, n(d, 'vCPU', 1) * nodes) : Math.min((lamIn * sMs * primaryLoad) / 1000, n(d, 'vCPU', 1) * shards) + (R ? (lamIn * sMs * replicaLoad * R) / 1000 : 0);
+          st.cpu = search ? Math.min((lamIn * esWork) / 1000, n(d, 'vCPU', 1) * nodes) : leaderless ? Math.min((lamIn * sMs * clusterWork) / 1000, n(d, 'vCPU', 1) * nodes) : Math.min((lamIn * sMs * primaryLoad) / 1000, n(d, 'vCPU', 1) * shards) + (R ? (lamIn * sMs * replicaLoad * R) / 1000 : 0);
+          if (forkMs > 0 && !search && !leaderless) {
+            st.cpu += (lamIn * forkMs) / 1000;
+            sMs += forkMs; // (a query that waits for its backend to start waits for this too, on average)
+          }
           st.cpuCap = servers * queues;
           if (last) {
             if (ondisk) notes.push(`Hot data ${n(d, 'workingSetGB')} GB does not fit in ${n(d, 'ramGB')} GB RAM: queries hit disk (~4x slower). Add RAM before CPU.`);
             if ((poolShare.get(id) ?? 1) < 1) notes.push(`Fixed-size pools (HikariCP) want ${fmt(poolWant.get(id)!)} connections, ${fmt(lzr?.budget ?? connBudget(d))} are free under max_connections: put PgBouncer/ProxySQL in front or shrink pools.`);
             if (lzr && lzr.want > lzr.room + 0.01) notes.push(`Pools need ${fmt(lzr.want, lzr.want < 10 ? 1 : 0)} more connections but only ${fmt(lzr.room)} are left after fixed-size pools and superuser slots: the rest get "too many clients" errors. Put PgBouncer in front or cap the pools.`);
-            if (leaderless) notes.push(`No primary: each of ${nodes} node(s) takes its share. A write goes to ${rf} replica(s) but is a cheap log append; a QUORUM read asks ${Math.floor(rf / 2) + 1}. Add nodes to add write capacity.`);
-            else notes.push(`Primary does ${(primaryLoad * 100).toFixed(0)}% of a query's work per request (writes 3x, reads split over ${1 + R} node(s)).`);
+            if (search) {
+              notes.push(`Every search goes to all ${shards} shard(s), one copy of each, and waits for the slowest. Each pays ~${SHARD_MS} ms fixed plus its slice of the data; replicas add search throughput, but every document is indexed again on each of ${1 + R} copies.`);
+              const fixed = (shards * SHARD_MS) / (shards * searchMs);
+              if (shards > 1 && fixed > 0.5) notes.push(`${(fixed * 100).toFixed(0)}% of each search's CPU is per-shard overhead: fewer, bigger shards (10-50 GB each) do the same search for less.`);
+            } else if (leaderless) notes.push(`No primary: each of ${nodes} node(s) takes its share. A write goes to ${rf} replica(s) but is a cheap log append; a QUORUM read asks ${Math.floor(rf / 2) + 1}. Add nodes to add write capacity.`);
+            else if (!search) notes.push(`Primary does ${(primaryLoad * 100).toFixed(0)}% of a query's work per request (writes 3x, reads split over ${1 + R} node(s)).`);
           }
         }
       } else if (r === 'queue') {
@@ -963,7 +1013,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       const wait = sMs > 0 ? queueWait(Math.min(admitted, served + 1e-9) / queues, muQ / queues, servers, sMs, cap) : 0;
       // a wait that hit the cap is a saturated queue whatever rho says (keeps its shape from flipping at rho = 1)
       const full = (rho: number, w: number) => (w >= cap - 1e-9 ? Math.max(1, rho) : rho);
-      const baseMs = n(d, 'latencyMs') + (r === 'service' ? n(d, 'waitMs') : 0);
+      const baseMs = n(d, 'latencyMs') + (r === 'service' ? n(d, 'waitMs') + (connects.get(id) ?? []).reduce((a, c) => a + c.perReq * c.ms, 0) : 0);
       ownBase.set(id, baseMs);
       queueOf.set(id, { mu: muQ, queues, servers, sMs, wait });
       // mean stall from pauses and throttling, so means match the tracer. A request can be caught by a pause
@@ -1018,6 +1068,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         ].filter((c) => c.p > 0);
         st.tail = {
           baseMs,
+          scatter: scatterOf.get(id),
           svcMs: sMs,
           cv,
           c: servers,
@@ -1179,8 +1230,17 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       const firm = shape ? Math.min(shape.sMs * Math.max(0, 1 - shape.cv) + shape.poolMs * 0.8 + shape.stretch, Math.max(0, own - base - queuedMs)) : 0; // thread-pool work: cv 0.2
       const work = step(base + firm, Math.max(0, own - base - queuedMs - firm), ownOk);
       let me: Mix = instant;
-      for (const q of qs) me = then(me, queued(q.c, q.rho, q.wait));
-      me = then(me, work);
+      const sc = scatterOf.get(id);
+      if (sc && qs[0]) {
+        // each shard request queues on its node, then runs; the search answers when the slowest one does
+        const cv = shape?.cv ?? 0.8;
+        const shard = (ms: number) => then(queued(qs[0].c, qs[0].rho, qs[0].wait), step(ms * (1 - cv), ms * cv));
+        const index = then(shard(sc.indexMs), fanout(shard(sc.indexMs), sc.replicas)); // the primary acks once every replica has it
+        me = then(step(base, 0, ownOk), blend([{ m: fanout(shard(sc.searchMs), sc.k), w: sc.share }, { m: index, w: 1 - sc.share }]));
+      } else {
+        for (const q of qs) me = then(me, queued(q.c, q.rho, q.wait));
+        me = then(me, work);
+      }
       let m: Mix = me;
       if (r === 'service') {
         const retries = n(d, 'retries');
@@ -1348,6 +1408,16 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     st.mood = down.has(x.id) || st.limit === 'memory' || st.limit === 'heap' || st.limit === 'down' ? 'dead' : st.in <= 0 ? 'idle' : st.util < 0.6 ? 'chill' : st.util < 0.85 ? 'busy' : st.util <= 1.0001 ? 'sweaty' : 'fire';
     if (r === 'source') st.mood = st.in > 0 ? (st.success > 0.99 ? 'chill' : st.success > 0.9 ? 'sweaty' : 'fire') : 'idle';
     if (inCycle.includes(x.id)) st.notes.push('Part of a loop: traffic on the edge that closes the loop is ignored.');
+    for (const c of connects.get(x.id) ?? []) {
+      const db = String(byId.get(c.db)!.data.name);
+      if (x.data.runtime === 'go') st.notes.push(`database/sql keeps only 2 idle connections per pool: with ~${fmt(c.inflight, 1)} queries in flight per pod, ${fmt((c.perReq / (dbCallsOf.get(x.id)?.get(c.db)?.calls ?? 1)) * 100)}% of queries to ${db} open a new connection (+${fmtMs(c.ms)} of handshakes each). Turn on Reuse DB connections (SetMaxIdleConns).`);
+      else st.notes.push(`Connects to ${db} on every request (${x.data.runtime === 'django' ? "Django's CONN_MAX_AGE = 0" : 'php-fpm without persistent connections'}): +${fmtMs(c.ms)} of TCP, startup and auth each time, and a new backend on the database. Turn on Reuse DB connections.`);
+    }
+    if (role(x.id) === 'database' && (connectRate.get(x.id) ?? 0) > 0.5) {
+      const rate = connectRate.get(x.id)!;
+      const share = (rate * (CONNECT_CPU_MS[String(x.data.kind)] ?? 0)) / 1000 / Math.max(1e-9, st.cpu ?? 0);
+      st.notes.push(`${fmt(rate)} new connections a second: ${x.data.kind === 'postgres' ? 'Postgres forks a backend process for each' : 'MySQL starts a thread and authenticates each'}, ${fmt(share * 100)}% of its CPU. Reuse connections, or put PgBouncer in front.`);
+    }
     if (down.has(x.id) && role(x.id) !== 'group' && st.in > 0 && notReady(x.id)) st.notes.push('Its node has been NotReady for over 40 s: Kubernetes took its pods out of the Service endpoints, so calls are refused at once. They are evicted after 5 minutes.');
     if (silent.has(x.id) && role(x.id) !== 'group' && st.in > 0) st.notes.push('Its machine is down, so nothing answers (no RST): every caller waits out its own timeout, holding a thread or connection meanwhile. Short connect timeouts and a circuit breaker stop it spreading.');
     st.silent = silent.has(x.id) || undefined;
