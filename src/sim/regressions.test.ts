@@ -847,3 +847,51 @@ test('round 11: the OOM killer takes the biggest process first, and proxies keep
   assert.ok(r.nodes.u.success > 0.99 && t.okRate > 0.99, 'the dead pod is still an endpoint: 5 s connect timeout, then the next upstream');
   assert.ok(Math.abs(r.nodes.u.latency - 2500) < 150 && Math.abs(t.mean - r.nodes.u.latency) < 250, `${r.nodes.u.latency} vs tracer ${t.mean}`);
 });
+
+test('round 12: every cache lookup is a hit or a miss with its own fetch, and consumers split work the way brokers really do', () => {
+  // ten lookups at 90% hits, a 2 s fetch on a miss, a 100 ms deadline: only requests that miss nothing make it
+  for (const parallel of [false, true]) {
+    const g = graph([['u', 'users', { rps: 10 }], ['api', 'go', { timeoutMs: 100, parallel }], ['c', 'redis', { hitRate: 0.9 }], ['s3', 's3', { latencyMs: 2000 }]], [['u', 'api'], ['api', 'c', 10], ['c', 's3']]);
+    const r = simulate(g);
+    assert.ok(Math.abs(r.nodes.api.success - 0.9 ** 10) < 0.02 && Math.abs(traceTail(g, r, { n: 4000 })!.okRate - 0.9 ** 10) < 0.03, `${r.nodes.api.success}`);
+  }
+  // a crashed consumer takes nothing: the healthy one takes it all, and nobody's failures are invented
+  const g = graph([['u', 'users', { rps: 100 }], ['q', 'sqs'], ['w1', 'worker', { cacheMB: 900 }], ['w2', 'worker', { replicas: 4 }]], [['u', 'q'], ['q', 'w1'], ['q', 'w2']]);
+  let live = {};
+  for (let t = 0; t < 30; t++) live = advance(g, live, simulate(g, { live }), 1);
+  const r = simulate(g, { live });
+  assert.equal(r.nodes.w1.limit, 'memory');
+  assert.ok(Math.abs(r.nodes.w2.in - 100) < 1 && (r.nodes.q.dlq ?? 0) < 0.01, `${r.nodes.w2.in} ${r.nodes.q.dlq}`);
+  // one partition has one owner in a group: the second consumer sits idle
+  const k = simulate(graph([['u', 'users', { rps: 100 }], ['k', 'kafka', { partitions: 1, fanout: false }], ['a', 'worker'], ['b', 'worker']], [['u', 'k'], ['k', 'a'], ['k', 'b']]));
+  assert.ok(Math.abs(k.nodes.a.in - 100) < 1 && k.nodes.b.in < 0.01);
+  // SQS brings a failed message back after 30 s; RabbitMQ requeues it at once
+  const q = (kind: string, sec: number) => {
+    const g = graph([['u', 'users', { rps: 10 }], ['q', kind, { maxReceives: 5 }], ['w', 'worker'], ['p', 'payment', { errorRate: 1, latencyMs: 1 }]], [['u', 'q'], ['q', 'w'], ['w', 'p']]);
+    let live = {};
+    for (let t = 0; t < sec; t++) live = advance(g, live, simulate(g, { live }), 1);
+    return simulate(g, { live }).nodes.q;
+  };
+  assert.ok((q('sqs', 5).dlq ?? 0) < 0.01 && (q('sqs', 130).dlq ?? 0) > 9, 'nothing dead-lettered before 4 × 30 s');
+  assert.ok((q('rabbitmq', 5).dlq ?? 0) > 9);
+});
+
+test('round 12: sync workers run one request each, rollouts and HPA respect what fits, and costs multiply through nested loops', () => {
+  const fpm = (threads: number) => simulate(graph([['u', 'users', { rps: 50 }], ['api', 'laravel', { replicas: 1, workers: 1, waitMs: 100, threads }]], [['u', 'api']])).nodes.api.capacity;
+  assert.equal(fpm(20), fpm(1), 'a php-fpm child has no request threads');
+  // four pods fill the node: no surge pod fits, so each round replaces only the one it may take down
+  const g = graph([['u', 'users', { rps: 20 }], ['n', 'k8s-node', { vCPU: 4, ramGB: 32 }], ['api', 'go', { replicas: 4 }, 'n']], [['u', 'api']]);
+  let live: Live = { api: { deploy: { strategy: 'rolling', t: 0, badRate: 0.5 } } };
+  for (let t = 0; t < 2; t++) live = advance(g, live, simulate(g, { live }), 1);
+  assert.match(simulate(g, { live }).nodes.api.notes.join('\n'), /1\/4 pods updated/);
+  const hpa = graph([['u', 'users', { rps: 12500 }], ['api', 'go', { replicas: 10, autoscale: true, minReplicas: 1, maxReplicas: 3 }]], [['u', 'api']]);
+  let lh: Live = {};
+  for (let t = 0; t < 30; t++) lh = advance(hpa, lh, simulate(hpa, { live: lh }), 1);
+  assert.equal(lh.api.replicas, 3, 'above maxReplicas the HPA scales to max whatever the metric says');
+  const a = analyzeCode('async def handler():\n    for i in range(10):\n        for j in range(10):\n            await cursor.execute(sql)\n            await asyncio.sleep(.01)');
+  assert.equal(a.dbCalls, 100);
+  assert.equal(a.waitMs, 1000);
+  // libuv pool threads use the other cores: no "never scales" warning for a crypto-bound Node service
+  const node = simulate(graph([['u', 'users', { rps: 55 }], ['api', 'nestjs', { replicas: 1, workers: 1, vCPU: 4, cryptoMs: 65, autoscale: true, minReplicas: 1 }]], [['u', 'api']])).nodes.api;
+  assert.ok((node.cpu ?? 0) > 3 && !node.notes.some((x) => /never scales/.test(x)));
+});

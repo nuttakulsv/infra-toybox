@@ -66,7 +66,7 @@ export type Field = {
   show?: (d: NodeData) => boolean;
 };
 
-const threaded = (d: NodeData) => ['threads', 'sync'].includes(RUNTIMES[d.runtime as string]?.model);
+const threaded = (d: NodeData) => RUNTIMES[d.runtime as string]?.model === 'threads'; // (a sync worker runs one request at a time)
 const perProcess = (d: NodeData) => !RUNTIMES[d.runtime as string]?.allCores;
 const gcIs = (...gc: Runtime['gc'][]) => (d: NodeData) => gc.includes(RUNTIMES[d.runtime as string]?.gc);
 

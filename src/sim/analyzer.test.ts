@@ -93,7 +93,7 @@ test('indentation and inline callbacks identify loop bodies', () => {
         for item in user.items:
             cursor.execute('SELECT * FROM items')
     cursor.execute('SELECT * FROM users LIMIT 10')`);
-  assert.equal(python.dbCalls, 11);
+  assert.equal(python.dbCalls, 101, "a query inside two nested loops runs 10 × 10 times");
   assert.ok(python.findings.some(f => f.line === 3 && f.message.includes('O(n^2)')));
   assert.ok(python.findings.some(f => f.line === 4 && f.message.includes('LIMIT')));
   const ruby = analyzeCode(`def index

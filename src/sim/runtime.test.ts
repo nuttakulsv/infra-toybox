@@ -27,7 +27,12 @@ test('JVM: 25% default heap is too small for 250 MiB of cache, 90% leaves no roo
   assert.equal(small.mood, 'dead');
   assert.match(small.notes.join('\n'), /Java heap space/);
   assert.notEqual(app(api('spring', { ramGB: 1, cacheMB: 250, heapPct: 70 })).mood, 'dead');
-  assert.equal(app(api('spring', { ramGB: 1, cacheMB: 250, heapPct: 95 })).limit, 'memory'); // heap + metaspace + stacks > 1 GiB
+  // heap + metaspace + stacks > 1 GiB once the heap grows to its max: a warning while it is still small
+  assert.match(notes(api('spring', { ramGB: 1, cacheMB: 250, heapPct: 95 })), /OOM-kills the pod/);
+  // a quiet JVM holds what it needs, not -Xmx: 120 MiB live in a 90% heap of 2 GiB is no OOM kill
+  const quiet = app(api('spring', { replicas: 1, ramGB: 2, heapPct: 90 }, 1));
+  assert.notEqual(quiet.limit, 'memory');
+  assert.ok(quiet.runtime!.heapMB < 600, `${quiet.runtime!.heapMB}`);
 });
 
 test('JVM ergonomics pick SerialGC under 2 CPUs or 1792 MiB', () => {

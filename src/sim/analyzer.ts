@@ -296,11 +296,13 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
     loopDepth--;
     if (forLoop) forDepth--;
   };
+  // a loop inside a loop runs its body the product of both counts
+  const times = () => (loopDepth > 0 ? multiplier ** loopDepth : 1);
   const countCall = (kind: CallKind, line: number, awaited: boolean) => {
-    result[kind] += loopDepth > 0 ? multiplier : 1;
+    result[kind] += times();
     if (syncDepth > 0 && (kind === 'dbCalls' || kind === 'httpCalls')) synchronizedLine ||= line;
     if (loopDepth > 0) {
-      add('bad', `N+1: ${kindNames[kind]} call inside a loop (line ${line}) ~x${multiplier} per request; batch it (IN (...)/findMany/Promise.all/DataLoader)`, line);
+      add('bad', `N+1: ${kindNames[kind]} call inside a loop (line ${line}) ~x${times()} per request; batch it (IN (...)/findMany/Promise.all/DataLoader)`, line);
       if (language === 'ts' && forDepth > 0 && awaited) add('info', 'sequential awaits; Promise.all would cut latency', line);
     }
   };
@@ -314,13 +316,13 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
       // bcrypt doubles its work per cost step: cost 10 ≈ 65 ms of CPU, 12 ≈ 260 ms
       const cost = Number(/\b(?:cost|rounds|log_rounds|workFactor)\s*[:=]\s*(\d{1,2})\b|[(,]\s*(\d{1,2})\s*\)/.exec(rawLines[index])?.slice(1).find(Boolean) ?? 10);
       const ms = /bcrypt/i.test(text) && cost >= 4 && cost <= 20 ? Math.round(65 * 2 ** (cost - 10)) : 65;
-      const times = passwords * (loopDepth > 0 ? multiplier : 1);
+      const hashes = passwords * times();
       if (language === 'ts' && /bcryptjs|Sync\s*\(/.test(text)) {
         // runs on the event loop itself: JS cost (bcryptjs is ~3x slower than native), divided back by the runtime factor the engine applies
-        cpu += (times * ms * (/bcryptjs/.test(text) ? 3 : 1)) / 2;
+        cpu += (hashes * ms * (/bcryptjs/.test(text) ? 3 : 1)) / 2;
         add('bad', `Password hashing ≈ ${ms} ms on the event loop (bcryptjs / *Sync): nothing else runs meanwhile. Use native async bcrypt`, line);
       } else {
-        result.cryptoMs += times * ms;
+        result.cryptoMs += hashes * ms;
         add('warn', language === 'ts'
           ? `Password hashing ≈ ${ms} ms of CPU on the libuv pool (UV_THREADPOOL_SIZE, 4 per process)`
           : `Password hashing ≈ ${ms} ms of CPU per call`, line);
@@ -361,7 +363,7 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
     for (const match of text.matchAll(waits)) {
       const name = match[0].slice(0, -1).trim();
       const duration = waitDuration(text, match.index + match[0].length, name, language);
-      const ms = Number.isFinite(duration) ? duration : 100;
+      const ms = (Number.isFinite(duration) ? duration : 100) * times();
       // time.sleep inside async def doesn't yield: the whole event loop stops for it (an awaited
       // asyncio.sleep, or a sleep imported from asyncio, yields)
       const awaited = /\bawait\s+$/.test(text.slice(0, match.index));

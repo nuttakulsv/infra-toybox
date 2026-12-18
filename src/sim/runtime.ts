@@ -194,7 +194,13 @@ export function runtimeView(rt: Runtime, d: NodeData, load: RuntimeLoad): Runtim
         add(promo / Math.max(1, H - Y - L), mW, 3 + mW / P1, which === 'serial' ? 'Serial full GC' : 'Parallel full GC');
       }
       gcName = `${which === 'g1' ? 'G1' : which === 'zgc' ? 'Generational ZGC' : which === 'serial' ? 'SerialGC' : 'ParallelGC'}, heap ${Math.round(H)} MiB (${pct}% of ${Math.round(M)} MiB)`;
-      heap = H; // under steady allocation the JVM grows its heap to -Xmx and keeps it
+      // -Xmx is a ceiling, not what the JVM holds: it starts at InitialRAMPercentage (1/64) and grows the heap
+      // after a GC while at least 40% of it isn't free (MinHeapFreeRatio) or while pauses take more than
+      // 1/(1+GCTimeRatio) ≈ 8% of the time. Pauses come about as often as the free heap fills, so the heap
+      // that meets the target is the free room at -Xmx shrunk by how far below 8% it runs there.
+      const pauseShare = loop / 1000; // at -Xmx
+      heap = Math.min(H, Math.max(M / 64, L / 0.6, L + (H - L) * Math.min(1, pauseShare / 0.08)));
+      if (heap < H && H + native > M) notes.push(`‑Xmx ${Math.round(H)} MiB plus ${Math.round(native)} MiB outside the heap is more than the ${Math.round(M)} MiB container: the heap holds ${Math.round(heap)} MiB now, but once load makes it grow, the kernel OOM-kills the pod before Java ever throws OutOfMemoryError.`);
       if (L >= 0.98 * H) crash = 'java.lang.OutOfMemoryError: Java heap space';
       else if (L > 0.75 * H) notes.push(`Live data ${Math.round(L)} MiB fills ${Math.round((L / H) * 100)}% of the ${Math.round(H)} MiB heap: GC works hard. Raise ‑XX:MaxRAMPercentage (default 25%).`);
       if (pct === 25 && M >= 1024 && L < 0.75 * H) notes.push(`Heap is 25% of the container (MaxRAMPercentage default). 60-75% is common for a single-JVM container.`);
