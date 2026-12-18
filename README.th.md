@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-ลองเล่นได้ที่ https://infra-toybox.nuttakul-sv.workers.dev (รันบน Cloudflare Workers ตอนนี้ปุ่มแชร์ลิงก์ยังปิดอยู่)
+ลองเล่นได้ที่ https://infra-toybox.nuttakul-sv.workers.dev (รันบน Cloudflare Workers)
 
 สนามเด็กเล่นสำหรับออกแบบ system architecture ลากของมาวางบนจอได้เลย ทั้ง gateway, load balancer, reverse proxy, service, database, cache, queue, Docker host และ node ของ Kubernetes ต่อสายเข้าหากัน แล้วดู request วิ่งผ่านแต่ละจุดจริงๆ
 
@@ -74,7 +74,23 @@ npm run deploy:vinext
 
 ทั้งสอง build อ่าน `next.config.ts` ไฟล์เดียวกัน standalone output จะเปิดเฉพาะใน Dockerfile (`NEXT_STANDALONE=1`) ไม่งั้น vinext จะพยายามสร้าง Node server ออกมาข้างๆ Worker ด้วย
 
-ตอนนี้ Worker ยังไม่ได้ต่อ database ปุ่ม Share เลยปิดไว้ ส่วนอื่นใช้ได้หมด ถ้าจะเปิดให้ต่อ Postgres ผ่าน Hyperdrive เพราะ Worker เก็บ connection pool ข้าม request แบบ pod ไม่ได้ Hyperdrive จะทำหน้าที่ pool ให้
+บน Workers ต่อ database ผ่าน Hyperdrive เพราะ Worker เก็บ connection pool ข้าม request แบบ pod ไม่ได้ `src/lib/db.workers.ts` จะเปิด client ใหม่ทุก query แล้วให้ Hyperdrive เป็นคนถือ pool จริงไว้ใกล้ๆ Postgres ส่วน `vite.config.ts` จะสลับมาใช้ไฟล์นี้เฉพาะตอน build ขึ้น Cloudflare วิธีตั้งค่า:
+
+```bash
+# สร้าง user ที่อ่านและเพิ่ม design ได้อย่างเดียว (รันด้วย admin หลัง migrate แล้ว)
+psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -c "select set_config('app.password', '<รหัสผ่านยาวๆ แบบสุ่ม>', false)" -f db/app-role.sql
+
+# ให้เชื่อเฉพาะ CA ของ database ตัวเอง แล้วชี้ Hyperdrive ไปที่ user ของแอป
+npx cf ssl mtls-certificates create --ca --name db-root --certificates="$(cat root-ca.pem)"
+npx cf hyperdrive create --name infra-toybox --origin-scheme postgresql --origin-host <host> \
+  --origin-database infra_toybox --origin-user infra_toybox_app --origin-password=<password> \
+  --mtls-ca-certificate-id <id> --mtls-sslmode verify-full --origin-connection-limit 5
+```
+
+เอา id ของ Hyperdrive ใส่ใน `cloudflare.config.ts` แล้ว deploy ถ้าไม่ใส่ Worker ก็ยังรันได้ แค่ปุ่ม Share จะปิดไว้
+
+Postgres ที่เดโมใช้อยู่มี database ของแอปอื่นอยู่ด้วย user ของแอปเลยถูกจำกัดจำนวน connection และตั้ง statement timeout ไว้ 5 วินาที Hyperdrive เปิด connection ได้ไม่เกิน 5 เส้น และพอตาราง designs ใหญ่ถึง `SHARE_STORAGE_MB` (ค่าเริ่มต้น 100 MB) ก็จะไม่รับเพิ่มแล้ว ระบบที่ให้ใครก็เขียนข้อมูลได้แบบไม่ต้อง login ไม่ควรมีทางทำให้แอปข้างๆ ล่มไปด้วย
 
 จุดที่น่าสังเกตคือ probe ของ Kubernetes เรียก `/api/health?live` ไม่ได้เช็ก database เพราะตัว simulator ทำงานได้โดยไม่ต้องมี database ถ้า database สะดุดแล้ว pod ถูก restart หรือถูกถอดออกจาก Service ทั้งหมด หน้าเว็บจะล่มไปด้วยโดยไม่จำเป็น ส่วน `/api/health` แบบเต็มยังใช้กับ compose, smoke test และ monitoring
 

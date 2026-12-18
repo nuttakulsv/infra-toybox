@@ -7,11 +7,13 @@ const MAX_BYTES = 512 * 1024;
 const ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 // Proxy headers are only trustworthy when a proxy we control overwrites them (ingress-nginx sets
-// X-Real-IP and appends the peer as the LAST X-Forwarded-For hop). Exposed directly, a client can send
-// any value, so without TRUST_PROXY=1 everyone shares one bucket. The first XFF hop is never trusted.
-const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+// X-Real-IP and appends the peer as the LAST X-Forwarded-For hop; Cloudflare sets CF-Connecting-IP).
+// Exposed directly, a client can send any value, so without TRUST_PROXY everyone shares one bucket.
+// The first XFF hop is never trusted.
 function clientIp(req: Request): string {
-  if (!TRUST_PROXY) return 'everyone';
+  const trust = process.env.TRUST_PROXY;
+  if (trust === 'cloudflare') return req.headers.get('cf-connecting-ip') ?? 'everyone';
+  if (trust !== '1') return 'everyone';
   const real = req.headers.get('x-real-ip')?.trim();
   if (real) return real;
   const hops = req.headers.get('x-forwarded-for')?.split(',').map((s) => s.trim()).filter(Boolean);
@@ -58,6 +60,13 @@ export async function POST(req: Request) {
     return Response.json({ error: `Not a valid design (${e instanceof Error ? e.message : 'parse error'}).` }, { status: 400 });
   }
   const id = Array.from(randomBytes(10), (b) => ALPHABET[b % ALPHABET.length]).join('');
-  await pool.query('insert into designs (id, title, graph) values ($1, $2, $3)', [id, design.title, JSON.stringify({ nodes: design.nodes, edges: design.edges })]);
+  // hard cap on what anonymous saves can take, whatever gets past the rate limits: the database
+  // server may be shared with other apps, and a full disk would take them down too
+  const capBytes = Number(process.env.SHARE_STORAGE_MB ?? 100) * 1024 * 1024;
+  const saved = await pool.query(
+    "insert into designs (id, title, graph) select $1, $2, $3 where pg_total_relation_size('designs') < $4",
+    [id, design.title, JSON.stringify({ nodes: design.nodes, edges: design.edges }), capBytes],
+  );
+  if (saved.rowCount === 0) return Response.json({ error: 'Share storage is full. Export the design as a file instead.' }, { status: 507 });
   return Response.json({ id }, { status: 201 });
 }

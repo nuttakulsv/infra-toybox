@@ -2,7 +2,7 @@
 
 [ภาษาไทย](README.th.md)
 
-Try it: https://infra-toybox.nuttakul-sv.workers.dev (runs on Cloudflare Workers; share links are off there for now)
+Try it: https://infra-toybox.nuttakul-sv.workers.dev (runs on Cloudflare Workers)
 
 A drag-and-drop playground for system architecture. Put gateways, load balancers, reverse proxies, services, databases, caches, queues, Docker hosts and Kubernetes nodes on a canvas, wire them up, and watch requests flow through.
 
@@ -58,7 +58,7 @@ The repo is also a small, complete example of shipping a Next.js app. Everything
 | Cloudflare Workers | `vite.config.ts`, `cloudflare.config.ts` | The same app built with [vinext](https://github.com/cloudflare/vinext) (the Next.js API on Vite) and deployed as a Worker. No code changes; the Docker image still uses Next's own standalone build. |
 | CI/CD | `.github/workflows/ci.yml` | Typecheck, tests, the Next and Worker builds on every PR; image build with layer cache; a compose smoke test; pushes to GHCR on `main`. |
 | Health | `src/app/api/health/route.ts` | `/api/health` checks the database, `/api/health?live` only checks the process. |
-| Share API | `src/app/api/designs/`, `src/sim/design.ts` | Anonymous writes, so: body size capped while streaming, designs checked against an allowlist (server and browser), per-IP limit keyed on the proxy's address, plus body-size and rate limits on the Ingress. |
+| Share API | `src/app/api/designs/`, `src/sim/design.ts` | Anonymous writes, so: body size capped while streaming, designs checked against an allowlist (server and browser), per-IP limit keyed on an address the proxy sets (`X-Real-IP` or `CF-Connecting-IP`), a total storage cap, and a database login that can only read and insert. Plus body-size and rate limits on the Ingress. |
 
 ```bash
 docker compose up --build                 # app on :3000 with its own Postgres
@@ -78,7 +78,23 @@ npm run deploy:vinext
 
 Both builds read the same `next.config.ts`. Standalone output is switched on only inside the Dockerfile (`NEXT_STANDALONE=1`), otherwise vinext would try to emit a Node server next to the Worker.
 
-The Worker has no database yet, so Share is turned off there and everything else works. To turn it on, give it a Postgres through Hyperdrive. A Worker can't keep a connection pool between requests the way a pod can, so Hyperdrive does the pooling.
+On Workers the database goes through Hyperdrive. A Worker can't keep a pool between requests the way a pod can, so `src/lib/db.workers.ts` opens a client per query and Hyperdrive keeps the real pool next to Postgres. `vite.config.ts` swaps that file in for the Cloudflare build only. Setting it up:
+
+```bash
+# a login that can only read and insert designs (run as the admin, after migrations)
+psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -c "select set_config('app.password', '<long random password>', false)" -f db/app-role.sql
+
+# trust only your database's CA, then point Hyperdrive at the app login
+npx cf ssl mtls-certificates create --ca --name db-root --certificates="$(cat root-ca.pem)"
+npx cf hyperdrive create --name infra-toybox --origin-scheme postgresql --origin-host <host> \
+  --origin-database infra_toybox --origin-user infra_toybox_app --origin-password=<password> \
+  --mtls-ca-certificate-id <id> --mtls-sslmode verify-full --origin-connection-limit 5
+```
+
+Put the Hyperdrive id in `cloudflare.config.ts` and deploy. Without it the Worker still runs; Share is just turned off.
+
+The live demo's Postgres server also hosts other apps' databases. That is why the app login has a connection limit and a 5 s statement timeout, why Hyperdrive may open at most 5 connections, and why saves stop once the designs table reaches `SHARE_STORAGE_MB` (100 MB by default). Anonymous writes on a shared server should never be able to take the neighbours down.
 
 One choice worth pointing out: the Kubernetes probes use `/api/health?live`, not the database check. The simulator works without the database, so a database hiccup shouldn't restart every pod or pull them all out of the Service. The full check is still there for compose, smoke tests and monitoring.
 

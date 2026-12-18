@@ -5,6 +5,7 @@ export default defineConfig({
     name: "infra-toybox",
     entrypoint: "vinext/server/fetch-handler",
     compatibilityDate: "2026-12-18",
+    compatibilityFlags: ["nodejs_compat"], // pg needs Node built-ins
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",
@@ -12,6 +13,11 @@ export default defineConfig({
     },
     env: {
       ASSETS: bindings.assets(),
+      // Postgres through Hyperdrive: pooled near the database, TLS verified against the RDS root CA.
+      // Its login is infra_toybox_app (db/app-role.sql), not the admin user.
+      HYPERDRIVE: bindings.hyperdrive({ id: "a649d12e70374da0b5c3f8c2dcfc8055" }),
+      // the client address comes from CF-Connecting-IP, which Cloudflare sets and clients can't fake
+      TRUST_PROXY: bindings.text("cloudflare"),
     },
   }),
 });
