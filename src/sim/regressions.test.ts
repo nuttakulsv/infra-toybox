@@ -757,3 +757,23 @@ test('max_connections: HikariCP holds its whole pool, lazy pools hold what is in
   assert.ok(r.nodes.g.success < 0.1, `10 × 10 Hikari connections leave nothing under 100 - 3 superuser slots (${r.nodes.g.success})`);
   assert.ok(r.nodes.db.notes.some((x) => /too many clients/.test(x)));
 });
+
+test('a proxy gives up on a dead machine at its connect timeout, and Kubernetes routes away once the node is NotReady', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['ing', 'ingress', { algorithm: 'path' }], ['host', 'docker', { down: true }], ['a', 'go', {}, 'host']], [['u', 'ing'], ['ing', 'a']]);
+  const r = simulate(g);
+  assert.ok(Math.abs(r.nodes.u.latency - 5000) < 100, `ingress-nginx connect timeout is 5 s (${r.nodes.u.latency})`);
+  assert.ok(traceTail(g, r)!.okRate < 0.01, 'every request ends in a 504');
+  const k = graph([['u', 'users', { rps: 100 }], ['api', 'go'], ['n', 'k8s-node', { down: true, vCPU: 8, ramGB: 32 }], ['b', 'go', {}, 'n']], [['u', 'api'], ['api', 'b']]);
+  let live: Live = {};
+  assert.ok(simulate(k, { live }).nodes.api.latency > 9000, 'at first nothing answers');
+  for (let t = 0; t < 45; t++) live = advance(k, live, simulate(k, { live }), 1);
+  assert.ok(simulate(k, { live }).nodes.api.latency < 10, 'NotReady: the pods left the endpoints, calls are refused at once');
+});
+
+test('a machine out of memory: the kernel kills the biggest process, one pod at a time', () => {
+  const r = simulate(graph([['u', 'users', { rps: 300 }], ['h', 'docker', { vCPU: 8, ramGB: 4 }], ['api', 'go', { replicas: 4, ramGB: 2, allocKB: 800, cacheMB: 1000 }, 'h']], [['u', 'api']]));
+  if ((r.groups.h.mem ?? 0) > 4096) {
+    assert.ok((r.nodes.api.replicas ?? 4) < 4);
+    assert.ok(r.nodes.api.notes.some((x) => /OOM killer/.test(x)));
+  } else assert.fail(`the design should overfill the host (${r.groups.h.mem} MB)`);
+});

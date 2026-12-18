@@ -9,7 +9,7 @@
 // M/M/c approximation. It is a teaching model, not a benchmark: good for "which part breaks
 // first and roughly when", not for exact numbers.
 
-import { FIELDS, KIND, RUNTIMES, fmt, fmtMs, type NodeData, type Role, type Value } from './catalog.ts';
+import { FIELDS, KIND, PROXY_MS, RUNTIMES, fmt, fmtMs, type NodeData, type Role, type Value } from './catalog.ts';
 import { attempts, blend, both, deadline, fanout, floor as lowest, instant, mean, okShare, queued, repeat, retry, shift, step, then, type Mix } from './mix.ts';
 import { runtimeView, warmFactor, type Pause } from './runtime.ts';
 export type { Pause };
@@ -21,7 +21,7 @@ export type Graph = { nodes: SimNode[]; edges: SimEdge[] };
 export type Strategy = 'recreate' | 'rolling' | 'blue-green' | 'canary';
 export type Deploy = { strategy: Strategy; t: number; badRate: number; rolledBack?: boolean; done?: boolean; stuck?: boolean };
 /** State that changes with the clock: autoscaled replicas, rollouts, queue backlog. */
-export type Live = Record<string, { replicas?: number; pending?: number[]; lowFor?: number; sinceScale?: number; deploy?: Deploy; backlog?: number; backlogs?: Record<string, number>; cold?: number[]; poolThreads?: number }>;
+export type Live = Record<string, { replicas?: number; pending?: number[]; lowFor?: number; sinceScale?: number; deploy?: Deploy; backlog?: number; backlogs?: Record<string, number>; cold?: number[]; poolThreads?: number; deadFor?: number }>;
 
 export type Limit = 'cpu' | 'blocked-loop' | 'concurrency' | 'threads' | 'threadpool' | 'db-pool' | 'max-connections' | 'instances' | 'quota' | 'rate-limit' | 'memory' | 'heap' | 'disk' | 'down' | 'none';
 export type Mood = 'idle' | 'chill' | 'busy' | 'sweaty' | 'fire' | 'dead';
@@ -102,6 +102,7 @@ const SATURATED_MS = 5000; // what "the queue is full" feels like for nodes with
 const ITERATIONS = 60;
 const CALL_CPU_MS = 0.05; // Go-equivalent CPU per outgoing call (driver, serialization)
 const CFS_PERIOD_MS = 100;
+const NODE_NOT_READY_SEC = 40; // node-monitor-grace-period
 const NO_ANSWER_MS = 127000; // a connect to a dead host: Linux retries the SYN 6 times (tcp_syn_retries) before giving up
 const DRAIN_SEC = 1; // consumers with spare capacity work a backlog down over about this long
 
@@ -285,10 +286,23 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     return list;
   };
   const isHost = (id: string) => role(id) === 'group' && byId.get(id)!.data.vCPU !== undefined;
+  const hostOom = new Map<string, { used: number; ram: number; host: string; pods: number; all: boolean }>();
+  // memory a part really uses on its machine (a database: its hot data and overhead, not the RAM it was given)
+  const memOnHost = (id: string) => {
+    const st = S[id];
+    const d = byId.get(id)!.data;
+    // (every pod that keeps trying to run, the crash-looping ones included)
+    if (st.mem !== undefined) return st.mem * ((scheduled.get(id)?.reps ?? live[id]?.replicas ?? n(d, 'replicas', 1)) + (st.surge ?? 0));
+    if (role(id) === 'database') return Math.min(n(d, 'ramGB', 1), n(d, 'workingSetGB', 1) + 0.25) * 1024 * (1 + n(d, 'readReplicas')) * n(d, 'shards', 1);
+    return 256;
+  };
   const down = new Set(g.nodes.filter((x) => x.data.down || ancestors(x.id).some((a) => byId.get(a)!.data.down)).map((x) => x.id));
   // a crashed process on a live machine answers a connection with RST at once; a dead machine or zone answers
   // nothing, and the caller's SYNs go unanswered until its own timeout (Linux gives up after ~127 s)
-  const silent = new Set(g.nodes.filter((x) => down.has(x.id) && (role(x.id) === 'group' || ancestors(x.id).some((a) => byId.get(a)!.data.down))).map((x) => x.id));
+  // (Kubernetes notices a dead node: after ~40 s it is NotReady, its pods leave the Service endpoints, and
+  // kube-proxy refuses connections to them at once)
+  const notReady = (id: string) => ancestors(id).some((a) => byId.get(a)!.data.kind === 'k8s-node' && (live[a]?.deadFor ?? 0) >= NODE_NOT_READY_SEC);
+  const silent = new Set(g.nodes.filter((x) => down.has(x.id) && (role(x.id) === 'group' || ancestors(x.id).some((a) => byId.get(a)!.data.down)) && !notReady(x.id)).map((x) => x.id));
   const hostOf = new Map<string, string>();
   for (const x of g.nodes) {
     const h = ancestors(x.id).find(isHost);
@@ -320,7 +334,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       if (y) y.w += x.w;
       else m.set(key, { ...x });
     }
-    return [...m.values()].map((x) => ({ m: edgeMix(x.e), w: x.w }));
+    return [...m.values()].map((x) => ({ m: edgeMix(x.e), w: x.w, e: x.e }));
   };
   // max_connections is per server, and replicas only take reads: the primary holds every write plus its
   // share of the reads, so the mix gets at most primary / (that share), however many replicas there are
@@ -407,7 +421,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     const want = live[id]?.replicas ?? n(d, 'replicas', 1);
     const ph0 = deployPhase(live[id]?.deploy, want, rt.startupSec);
     const p = scheduled.get(id);
-    return p ? { reps: p.reps, ph: { ...ph0, extraPods: p.extra }, pending: p.pending, want } : { reps: want, ph: ph0, pending: 0, want };
+    const killed = hostOom.get(id)?.pods ?? 0; // OOM-killed pods, restarting over and over
+    return p ? { reps: Math.max(0, p.reps - killed), ph: { ...ph0, extraPods: p.extra }, pending: p.pending, want } : { reps: Math.max(0, want - killed), ph: ph0, pending: 0, want };
   };
   // HikariCP fills its pool at startup (minimumIdle = maximumPoolSize) and holds it; the other pools open a
   // connection when a query needs one and close idle ones, so they hold about what is in flight (rate × time
@@ -522,6 +537,25 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     for (const id of order) {
       if (role(id) === 'source' && !down.has(id)) lam.set(id, n(byId.get(id)!.data, 'rps') * scale);
     }
+    // memory on each machine: when what runs there (databases by their hot data) needs more than its RAM,
+    // the kernel's OOM killer kills the biggest process; it restarts and gets killed again
+    hostOom.clear();
+    for (const x of g.nodes) {
+      if (!isHost(x.id) || it < 2) continue;
+      const kids = [...hostOf].filter(([, h]) => h === x.id).map(([id]) => ({ id, mb: memOnHost(id) }));
+      const used = kids.reduce((a, k) => a + k.mb, 0);
+      const ram = n(x.data, 'ramGB', 1) * 1024;
+      if (used > ram) {
+        // the killer takes the biggest process; a service loses pods one at a time until the rest fit
+        const victim = kids.reduce((a, k) => (k.mb > a.mb ? k : a));
+        const st = S[victim.id];
+        const pods = (scheduled.get(victim.id)?.reps ?? live[victim.id]?.replicas ?? n(byId.get(victim.id)!.data, 'replicas', 1)) + (st.surge ?? 0);
+        const per = st.mem !== undefined && pods > 0 ? victim.mb / pods : Infinity;
+        const k = Number.isFinite(per) ? Math.min(pods, Math.ceil((used - ram) / per - 1e-9)) : 1;
+        hostOom.set(victim.id, { used, ram, host: String(x.data.name), pods: k, all: !Number.isFinite(per) || k >= pods });
+      }
+    }
+
     // host contention from last pass's CPU demand, damped so it settles. CFS shares are max-min fair:
     // a container that wants less than its share gets what it wants, the rest split what is left in
     // proportion to their size. Every container ends up with at most `level` of the cores it asked for.
@@ -663,7 +697,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             dbCap = 0;
             continue;
           }
-          if (down.has(db) || S[db].limit === 'down') {
+          if (down.has(db) || S[db].limit === 'down' || S[db].limit === 'memory' || S[db].limit === 'heap') {
             // nothing listening: a connection attempt is refused at once, so the pool never fills up
             users.delete(id);
             capsNow.set(db, Infinity);
@@ -901,6 +935,13 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         if (n(d, 'rateLimit') > 0) tighten(n(d, 'rateLimit'), 'rate-limit');
       }
 
+      const oom = hostOom.get(id);
+      if (oom?.all) {
+        mu = 0;
+        limit = 'memory';
+        st.cpu = 0;
+      }
+      if (oom && last) notes.push(`${oom.host} is out of memory (${fmt(oom.used / 1024, 1)} of ${fmt(oom.ram / 1024, 1)} GB): the kernel's OOM killer kills the biggest process, ${oom.all ? 'this one' : `${oom.pods} of these pods`}. It restarts and gets killed again.`);
       if (down.has(id)) {
         mu = 0;
         limit = 'down';
@@ -1269,7 +1310,10 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       } else if (r === 'router' || r === 'cache') {
         const sh = share.get(id) ?? new Map<string, number>();
         const pass = r === 'router' ? 1 - n(d, 'cacheHit') : 1 - n(d, 'hitRate');
-        const onward = branches(kids.map((e) => ({ e, w: sh.get(e.id) ?? 0 })));
+        // a proxy gives up on an upstream after its connect timeout (nothing answers on a dead machine) or its
+        // read timeout, and answers 504 itself
+        const T = r === 'router' ? PROXY_MS[String(d.kind)] : undefined;
+        const onward = branches(kids.map((e) => ({ e, w: sh.get(e.id) ?? 0 }))).map((b) => (T ? { ...b, m: deadline(b.m, silent.has(b.e.target) ? T[0] : T[1]) } : b));
         // a leaf answers by itself; with every target down, misses fail
         const miss = !kids.length ? instant : onward.length ? blend(onward) : step(0, 0, 0);
         m = then(me, blend([{ m: instant, w: 1 - pass }, { m: miss, w: pass }]));
@@ -1304,6 +1348,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     st.mood = down.has(x.id) || st.limit === 'memory' || st.limit === 'heap' || st.limit === 'down' ? 'dead' : st.in <= 0 ? 'idle' : st.util < 0.6 ? 'chill' : st.util < 0.85 ? 'busy' : st.util <= 1.0001 ? 'sweaty' : 'fire';
     if (r === 'source') st.mood = st.in > 0 ? (st.success > 0.99 ? 'chill' : st.success > 0.9 ? 'sweaty' : 'fire') : 'idle';
     if (inCycle.includes(x.id)) st.notes.push('Part of a loop: traffic on the edge that closes the loop is ignored.');
+    if (down.has(x.id) && role(x.id) !== 'group' && st.in > 0 && notReady(x.id)) st.notes.push('Its node has been NotReady for over 40 s: Kubernetes took its pods out of the Service endpoints, so calls are refused at once. They are evicted after 5 minutes.');
     if (silent.has(x.id) && role(x.id) !== 'group' && st.in > 0) st.notes.push('Its machine is down, so nothing answers (no RST): every caller waits out its own timeout, holding a thread or connection meanwhile. Short connect timeouts and a circuit breaker stop it spreading.');
     st.silent = silent.has(x.id) || undefined;
     // a queue only keeps up if work arrives slower than it leaves: any steady lag grows without end
@@ -1313,12 +1358,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   for (const x of g.nodes) {
     if (role(x.id) !== 'group') continue;
     let mem = 0;
-    for (const [id, h] of hostOf) {
-      if (h !== x.id) continue;
-      const st = S[id];
-      const d = byId.get(id)!.data;
-      mem += st.mem !== undefined ? st.mem * ((st.replicas ?? 1) + (st.surge ?? 0)) : role(id) === 'database' ? n(d, 'ramGB') * 1024 * (1 + n(d, 'readReplicas')) * n(d, 'shards', 1) : 256;
-    }
+    for (const [id, h] of hostOf) if (h === x.id) mem += memOnHost(id);
     groups[x.id] = { cpu: groupCpu.get(x.id) ?? 0, cpuCap: n(x.data, 'vCPU'), mem, memCap: n(x.data, 'ramGB') * 1024, contention: contention.get(x.id) ?? 1, down: down.has(x.id) };
   }
   const edgeStats: SimResult['edges'] = {};
@@ -1358,6 +1398,16 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
 /** Move the clock forward dt seconds: autoscaling, rollouts, queue backlog. Returns new live state. */
 export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live {
   const next: Live = structuredClone(live);
+  // how long each k8s node has been dead (itself, or the zone it is in)
+  const byIdA = new Map(g.nodes.map((x) => [x.id, x]));
+  for (const x of g.nodes) {
+    if (x.data.kind !== 'k8s-node') continue;
+    let dead = !!x.data.down;
+    for (let p = x.parentId, i = 0; p && !dead && i < 50; p = byIdA.get(p)?.parentId, i++) dead = !!byIdA.get(p)?.data.down;
+    const lv = (next[x.id] ??= {});
+    if (dead) lv.deadFor = (lv.deadFor ?? 0) + dt;
+    else delete lv.deadFor;
+  }
   // the scheduler: rollout pods and new HPA pods start only where their requests fit (see placement)
   const fitsWith = (id: string, lv: Live[string]) => placement(g, { ...next, [id]: lv }).get(id);
   for (const x of g.nodes) {

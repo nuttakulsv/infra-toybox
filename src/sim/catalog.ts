@@ -324,6 +324,21 @@ export function newNodeData(kind: string, name?: string, overrides: Record<strin
   return { kind, name: name ?? k.label, down: false, ...k.defaults, ...overrides };
 }
 
+/** How long a proxy waits for an upstream before it answers 502/504 itself: to connect (a dead machine never
+ *  answers the SYN), then for the response. The products' own defaults. */
+export const PROXY_MS: Record<string, [connect: number, read: number]> = {
+  ingress: [5000, 60000], // ingress-nginx proxy-connect-timeout, proxy-read-timeout
+  nginx: [60000, 60000], // proxy_connect_timeout, proxy_read_timeout
+  envoy: [5000, 15000], // cluster connect_timeout, route timeout
+  haproxy: [5000, 30000], // the usual timeout connect / timeout server
+  traefik: [30000, Infinity], // dialTimeout; no response timeout by default
+  kong: [60000, 60000],
+  'apigw-managed': [29000, 29000], // integration timeout
+  alb: [10000, 60000], // target connection timeout, idle timeout
+  cdn: [30000, 30000], // 3 connection attempts of 10 s, origin response timeout
+  waf: [10000, 60000],
+};
+
 export function fmt(n: number, digits = 0): string {
   if (!Number.isFinite(n)) return '∞';
   const a = Math.abs(n);

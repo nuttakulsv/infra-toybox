@@ -12,7 +12,7 @@
 //
 // Everything is seeded, so the same state gives the same percentiles (no flicker between ticks).
 
-import { KIND } from './catalog.ts';
+import { KIND, PROXY_MS } from './catalog.ts';
 import { erlangC } from './mix.ts';
 import type { Graph, SimEdge, SimResult, TailParams } from './engine.ts';
 
@@ -200,7 +200,11 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         const e = pick(kids);
         if (!e) return kind === 'source' ? done(t, true) : done(t, false, 'no healthy target');
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2;
-        const res2 = visit(e.target, (kind === 'cache' ? connAt(caller, e.target, t, deadline) : t) + half, depth + 1, next, deadline);
+        // a proxy gives up on its upstream after its connect timeout (a dead machine) or read timeout: 504
+        const T = kind === 'router' ? PROXY_MS[String(d.kind)] : undefined;
+        const lim = T ? Math.min(deadline, t + (res.nodes[e.target]?.silent ? T[0] : T[1])) : deadline;
+        const res2 = visit(e.target, (kind === 'cache' ? connAt(caller, e.target, t, deadline) : t) + half, depth + 1, next, lim);
+        if (res2.end > lim) return done(lim + half, false, 'upstream timed out (504)');
         return done(res2.end + half, res2.ok);
       }
       // services (and anything else that calls on): every outgoing edge, N calls each
