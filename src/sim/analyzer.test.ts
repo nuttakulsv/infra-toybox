@@ -142,11 +142,22 @@ const sql = 'SELECT * FROM users';`);
   assert.deepEqual(result.findings.map(f => f.line), [3, 4, 5, 5]);
 });
 
-test('2,000-line input is analyzed in under 50 ms', () => {
-  const code = ['async function handler() {', ...Array.from({ length: 1998 }, (_, i) => `  const user${i} = await prisma.user.findUnique({ where: { id: ${i} } });`), '}'].join('\n');
-  const start = performance.now();
-  const result = analyzeCode(code);
-  const elapsed = performance.now() - start;
-  assert.equal(result.dbCalls, 1998);
-  assert.ok(elapsed < 50, `analysis took ${elapsed.toFixed(2)} ms`);
+test('analysis time grows linearly with input (no backtracking blowups)', () => {
+  // timed as a ratio, so a slow CI runner doesn't matter: 10x input should be ~10x time, quadratic would be ~100x
+  const code = (n: number) => ['async function handler() {', ...Array.from({ length: n }, (_, i) => `  const user${i} = await prisma.user.findUnique({ where: { id: ${i} } });`), '}'].join('\n');
+  const time = (src: string) => {
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const t = performance.now();
+      analyzeCode(src);
+      best = Math.min(best, performance.now() - t);
+    }
+    return best;
+  };
+  const small = code(2_000);
+  const big = code(20_000);
+  assert.equal(analyzeCode(small).dbCalls, 2_000);
+  time(small); // warm up the JIT
+  const ratio = time(big) / time(small);
+  assert.ok(ratio < 30, `10x input took ${ratio.toFixed(1)}x as long`);
 });
