@@ -44,7 +44,9 @@ export function runnableThreads(rt: Runtime, d: NodeData, vcpu: number, workers:
   const C = Math.max(0.01, vcpu);
   let p: number;
   if (rt.gc === 'go') p = aware ? Math.max(2, Math.ceil(C)) : hostCores; // Go 1.25+: GOMAXPROCS = max(2, ceil(limit))
-  else if (rt.allCores) p = aware ? Math.ceil(C) : hostCores; // JVM (JDK 10+), .NET, Tokio read the cgroup quota
+  // JVM (JDK 10+), .NET, Tokio read the cgroup quota, but only for the threads they size themselves (GC, JIT,
+  // ForkJoin): a fixed request pool like Tomcat's maxThreads=200 runs all its threads at once on the host's cores
+  else if (rt.allCores) p = Math.max(aware ? Math.ceil(C) : hostCores, rt.model === 'threads' ? workers * num(d, 'threads', rt.threads) : 0);
   else p = workers + (rt.gc === 'v8' || rt.gc === 'jsc' ? (num(d, 'cryptoMs') > 0 ? workers * num(d, 'uvThreads', 4) : 0) : 0);
   return Math.max(1, Math.min(p, hostCores));
 }

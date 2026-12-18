@@ -94,7 +94,7 @@ export const FIELDS: Record<string, Field> = {
   cpuMs: { label: 'Handler CPU work', type: 'number', min: 0, step: 0.1, unit: 'ms (Go-equivalent)', help: 'business logic per request; the runtime multiplies it. Each outgoing call adds ~0.05 ms of driver/serialization work. Paste code below to estimate.' },
   waitMs: { label: 'Fixed wait', type: 'number', min: 0, step: 1, unit: 'ms', help: 'sleeps, slow disk, anything that waits without CPU' },
   blockMs: { label: 'Blocks the event loop', type: 'number', min: 0, max: 600000, step: 1, unit: 'ms', help: 'time.sleep, requests.get or readFileSync inside an async handler: the loop runs nothing else meanwhile, though the CPU sits idle', show: (d) => RUNTIMES[d.runtime as string]?.model === 'event-loop' },
-  dbPool: { label: 'DB pool size', type: 'number', min: 1, max: 1000, step: 1, help: 'connections per worker process' },
+  dbPool: { label: 'DB pool size', type: 'number', min: 0, max: 1000, step: 1, help: "connections per worker process. 0 = no cap (Go's database/sql default): one per query in flight until max_connections refuses more. A process serving one request at a time (php-fpm, gunicorn sync) uses one" },
   parallel: { label: 'Call dependencies in parallel', type: 'toggle', help: 'Promise.all / errgroup: latency = slowest call instead of the sum' },
   retries: { label: 'Retries on failure', type: 'number', min: 0, max: 5, step: 1, help: 'each retry multiplies load on a struggling dependency' },
   timeoutMs: { label: 'Request timeout', type: 'number', min: 100, step: 100, unit: 'ms' },
@@ -115,7 +115,7 @@ export const FIELDS: Record<string, Field> = {
     ],
     help: 'round robin / least conn: the wires are copies of one backend, and a dead one is skipped. By host / path: each wire is its own route (/orders, /pay); a route with nothing ready answers 503.',
   },
-  cacheHit: { label: 'Cache hit ratio', type: 'number', min: 0, max: 1, step: 0.05, help: 'answered here without going further' },
+  cacheHit: { label: 'Cache hit ratio', type: 'number', min: 0, max: 1, step: 0.05, help: 'answered here without going further. A CDN caches static files (~0.9) but passes API and HTML responses through unless they send Cache-Control' },
   rateLimit: { label: 'Rate limit', type: 'number', min: 0, step: 100, unit: 'rps', help: '0 = off. Extra requests get 429.' },
   hitRate: { label: 'Hit rate', type: 'number', min: 0, max: 1, step: 0.05 },
   opsPerCore: { label: 'Ops per core', type: 'number', min: 1, step: 1000, unit: 'ops/s' },
@@ -188,7 +188,7 @@ const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   cpuMs: 0.5,
   waitMs: 0,
   blockMs: 0,
-  dbPool: 10,
+  dbPool: runtime === 'go' ? 0 : runtime === 'dotnet' ? 100 : 10, // database/sql: unlimited, Npgsql: 100, Hikari/pg/sqlx: 10
   parallel: false,
   retries: 0,
   timeoutMs: 10000,
@@ -233,7 +233,7 @@ export const KINDS: Kind[] = [
   { id: 'partner', label: 'Partners & bots', emoji: '🤖', role: 'source', category: 'Clients', blurb: 'Webhooks, partner integrations, crawlers, cron jobs.', fields: ['rps'], defaults: { rps: 50 } },
 
   // edge and routing
-  { id: 'cdn', label: 'CDN', emoji: '🌐', role: 'router', category: 'Edge & routing', blurb: 'Caches static files at the edge. JSON is not cached by default.', fields: managedFields, defaults: managed(0, 15, { cacheHit: 0.9 }) },
+  { id: 'cdn', label: 'CDN', emoji: '🌐', role: 'router', category: 'Edge & routing', blurb: 'Caches static files at the edge. JSON and HTML pass through to the origin unless they send Cache-Control.', fields: managedFields, defaults: managed(0, 15) },
   { id: 'waf', label: 'WAF', emoji: '🛡️', role: 'router', category: 'Edge & routing', blurb: 'Filters bad traffic before it reaches you.', fields: managedFields, defaults: managed(0, 1) },
   { id: 'alb', label: 'Load balancer (managed)', emoji: '⚖️', role: 'router', category: 'Edge & routing', blurb: 'Cloud L7 load balancer, scales by itself.', fields: managedFields, defaults: managed(0, 2) },
   { id: 'apigw-managed', label: 'API Gateway (managed)', emoji: '🚪', role: 'router', category: 'Edge & routing', blurb: 'Managed API gateway. Has an account-level rps quota.', fields: managedFields, defaults: managed(10000, 10, { algorithm: 'path' }) },

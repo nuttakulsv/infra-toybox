@@ -68,7 +68,7 @@ test('same state, same answer; traces start at the client', () => {
 
 test('placement: a call across regions pays the region round trip, across AZs about a millisecond', () => {
   const build = (where: 'same' | 'az' | 'region') => {
-    const g = graph([['u', 'users', { rps: 100 }], ['app', 'go'], ['db', 'postgres']], [['u', 'app'], ['app', 'db', 2]]);
+    const g = graph([['u', 'users', { rps: 100 }], ['app', 'go', { dbPool: 10 }], ['db', 'postgres']], [['u', 'app'], ['app', 'db', 2]]);
     const scope = where === 'region' ? 'region' : 'az';
     g.nodes.push({ id: 'z1', data: newNodeData('zone', 'z1', { scope, rttMs: 70 }) }, { id: 'z2', data: newNodeData('zone', 'z2', { scope, rttMs: 70 }) });
     g.nodes.find((x) => x.id === 'app')!.parentId = 'z1';

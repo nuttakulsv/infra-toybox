@@ -47,6 +47,7 @@ export type NodeStats = {
   memCap?: number;
   replicas?: number;
   pending?: number;
+  unscheduled?: number;
   lag?: number;      // msg/s the backlog grows by (negative = draining)
   lagBy?: Record<string, number>; // per subscription ('*' = shared work queue)
   dlq?: number;      // msg/s that use up their deliveries and go to the dead-letter queue
@@ -318,6 +319,14 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   };
   // max_connections is per server, and replicas only take reads: the primary holds every write plus its
   // share of the reads, so the mix gets at most primary / (that share), however many replicas there are
+  // connections one worker process opens: a process that runs one request at a time (php-fpm, gunicorn sync)
+  // or a few threads (Puma) never fills a bigger pool, and 0 means no cap (Go's database/sql default): a
+  // connection per query in flight, until the database's own max_connections refuses more
+  const poolOf = (d: NodeData) => {
+    const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
+    const size = n(d, 'dbPool', 10) > 0 ? n(d, 'dbPool', 10) : Infinity;
+    return (rt.model === 'threads' || rt.model === 'sync') && !d.parallel ? Math.min(size, Math.max(1, n(d, 'threads', rt.threads || 1))) : size;
+  };
   const connBudget = (d: NodeData) => {
     const [M, R, rr] = [n(d, 'maxConnections', 100) * n(d, 'shards', 1), n(d, 'readReplicas'), n(d, 'readRatio', 0.8)];
     return M / Math.max(1e-9, 1 - rr + rr / (1 + R));
@@ -327,7 +336,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   // when all pools together want more than max_connections
   const lanesOf = (id: string): Record<string, number> => {
     const out: Record<string, number> = {};
-    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(n(byId.get(id)!.data, 'dbPool', 10) * (poolShare.get(db) ?? 1)));
+    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(poolOf(byId.get(id)!.data) * (poolShare.get(db) ?? 1)));
     return out;
   };
   // load a crashed service would get if its callers had not given up on it (keeps crash state from flapping)
@@ -360,7 +369,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     const d = byId.get(id)!.data;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
     const { reps, ph } = podsOf(id);
-    return n(d, 'dbPool', 10) * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
+    const size = poolOf(d);
+    if (!Number.isFinite(size)) return 0; // an uncapped pool reserves nothing: it holds what is in flight
+    return size * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
   };
   // pods that run: Pending ones (no room on their k8s node) serve nothing and hold no connections
   const scheduled = placement(g, live);
@@ -582,7 +593,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             continue;
           }
           // sequential queries hold one connection at a time, so busy connections never exceed request slots
-          const conns = Math.min(n(d, 'dbPool', 10) * workers * up * (poolShare.get(db) ?? 1), d.parallel ? Infinity : slots * up);
+          const conns = Math.min(poolOf(d) * workers * up * (poolShare.get(db) ?? 1), d.parallel ? Infinity : slots * up);
           const q = queueOf.get(db);
           // what limits it elsewhere (CPU, its other databases) limits what it can push here
           let want = Math.min(lamLoad, cpuCap0, poolCap);
@@ -633,7 +644,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           // each query takes a connection from the pool and gives it back (database/sql, pg Pool, Hikari), so
           // the wait is per query: requests that make none (cache hits) never wait
           const perQ = Math.max(1e-9, sends);
-          if (!conn || conns / holdMs < conn.c / (conn.holdMs * conn.share)) conn = { c: conns / up, holdMs: holdMs / perQ, share: perQ / up, db, fail: overflow, per: perQ };
+          if (Number.isFinite(conns) && (!conn || conns / holdMs < conn.c / (conn.holdMs * conn.share))) conn = { c: conns / up, holdMs: holdMs / perQ, share: perQ / up, db, fail: overflow, per: perQ };
           if (last && overflow > 0.005) notes.push(`Pool to ${byId.get(db)!.data.name} is full: ${Math.round(overflow * 100)}% of the requests that query wait for a connection until they time out. The rest (cache hits) are fine.`);
         }
         dbCapOf.set(id, capsNow);
@@ -684,7 +695,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         st.mem = mem;
         st.memCap = memCap;
         st.replicas = reps;
-        st.pending = lv.pending?.length ?? 0;
+        st.pending = (lv.pending ?? []).filter((t) => t > 1e-6).length; // still starting
+        st.unscheduled = waiting; // no room on the node: Pending until something frees up
         st.newShare = ph.newShare;
         st.runtime = {
           gc: rv.gcName,
@@ -732,10 +744,11 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         });
         svcInfo.set(id, { sMs, holdMs, timeoutMs: n(d, 'timeoutMs', 10000), newShare: ph.newShare, badRate: lv.deploy?.rolledBack ? 0 : lv.deploy?.badRate ?? 0 });
         if (last) {
-          notes.push(`CPU: ${fmt(cores, 2)} core × ${fmt(upEff, 1)} pod at ${sMs.toFixed(2)} ms/req ≈ ${fmt((cores * upEff * 1000 * cont) / sMs)} rps`);
+          if (block > 0) notes.push(`CPU: ${fmt(cores, 2)} core × ${fmt(upEff, 1)} pod at ${(sMs - block).toFixed(2)} ms/req, plus ${fmtMs(block)} with the loop blocked (no CPU, nothing else runs) ≈ ${fmt(loopCap(sMs))} rps`);
+          else notes.push(`CPU: ${fmt(cores, 2)} core × ${fmt(upEff, 1)} pod at ${sMs.toFixed(2)} ms/req ≈ ${fmt((cores * upEff * 1000 * cont) / sMs)} rps`);
           if (d.autoscale && cores < vcpu * 0.8 && n(d, 'targetCpu', 70) / 100 > cores / vcpu) notes.push(`HPA measures CPU against the ${fmt(vcpu, 2)} vCPU requested, but this process can only use ${fmt(cores, 2)}: it tops out at ${Math.round((cores / vcpu) * 100)}%, below the ${n(d, 'targetCpu', 70)}% target, so it never scales. Request less CPU, add workers, or scale on rps.`);
           if (!rt.allCores && vcpu > workers) notes.push(`Only ${workers} of ${vcpu} vCPU used: ${rt.label} runs one process per core. Raise workers (cluster mode / PM2 / gunicorn -w) or run more, smaller pods.`);
-          if ((limit as Limit) === 'db-pool') notes.push(`DB pool runs dry: connections are held for every query round trip. A slow database shows up here first.`);
+          if ((limit as Limit) === 'db-pool' && lamIn > 0.9 * mu) notes.push(`DB pool runs dry: connections are held for every query round trip. A slow database shows up here first.`);
           if (threaded && Number.isFinite(slots)) notes.push(`${fmt(slots)} request slots per pod, each held ${fmtMs(holdMs)} ⇒ ${fmt((slots * up * 1000) / holdMs)} rps (Little's law)`);
           if (pinned) notes.push(`Virtual threads pinned by synchronized + blocking I/O: only ${slots} carrier threads per pod. Upgrade to JDK 24+ (JEP 491) or use ReentrantLock.`);
           if (starving && (limit as Limit) === 'threads') notes.push(`Thread pool starvation: blocked .Result/.Wait() calls hold all ${fmt(slots)} pool threads. The pool adds a few threads per second; make the call path async.`);
@@ -767,20 +780,27 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           const ondisk = n(d, 'workingSetGB') > n(d, 'ramGB', 1) * 0.75;
           sMs = n(d, 'queryMs', 0.2) * (ondisk ? 4 : 1);
           const perNode = (n(d, 'vCPU', 1) * 1000 * cont) / sMs;
-          const primaryLoad = rr / (1 + R) + (1 - rr) * 3; // writes cost ~3x and all land on the primary
-          const replicaLoad = R > 0 ? rr / (1 + R) + (1 - rr) * 0.5 : 0; // replicas also replay writes
+          // Cassandra has no primary: any node coordinates, a write goes to RF replicas as a commit-log append
+          // plus a memtable insert (cheaper than a read), a QUORUM read asks a majority and may merge SSTables
+          const leaderless = d.kind === 'cassandra';
+          const nodes = shards * (1 + R);
+          const rf = Math.min(3, nodes);
+          const clusterWork = rr * (Math.floor(rf / 2) + 1) + (1 - rr) * 0.4 * rf;
+          const primaryLoad = leaderless ? clusterWork / nodes : rr / (1 + R) + (1 - rr) * 3; // writes cost ~3x and all land on the primary
+          const replicaLoad = R > 0 && !leaderless ? rr / (1 + R) + (1 - rr) * 0.5 : 0; // replicas also replay writes
           servers = n(d, 'vCPU', 1);
           queues = (1 + R) * shards;
           cv = ondisk ? 1.2 : 0.8; // disk reads and the odd slow plan make databases spiky
-          tighten((shards * perNode) / Math.max(primaryLoad, replicaLoad), ondisk ? 'disk' : 'cpu');
+          tighten(((leaderless ? 1 : shards) * perNode) / Math.max(primaryLoad, replicaLoad), ondisk ? 'disk' : 'cpu'); // (leaderless load is already per node)
           const maxConn = connBudget(d);
           tighten((maxConn * 1000) / (n(d, 'latencyMs', 1) + sMs), 'max-connections');
-          st.cpu = Math.min((lamIn * sMs * primaryLoad) / 1000, n(d, 'vCPU', 1) * shards) + (R ? (lamIn * sMs * replicaLoad * R) / 1000 : 0);
+          st.cpu = leaderless ? Math.min((lamIn * sMs * clusterWork) / 1000, n(d, 'vCPU', 1) * nodes) : Math.min((lamIn * sMs * primaryLoad) / 1000, n(d, 'vCPU', 1) * shards) + (R ? (lamIn * sMs * replicaLoad * R) / 1000 : 0);
           st.cpuCap = servers * queues;
           if (last) {
             if (ondisk) notes.push(`Hot data ${n(d, 'workingSetGB')} GB does not fit in ${n(d, 'ramGB')} GB RAM: queries hit disk (~4x slower). Add RAM before CPU.`);
             if ((poolShare.get(id) ?? 1) < 1) notes.push(`Connection pools want ${fmt(poolWant.get(id)!)} connections, max_connections is ${fmt(maxConn)}: put PgBouncer/ProxySQL in front or shrink pools.`);
-            notes.push(`Primary does ${(primaryLoad * 100).toFixed(0)}% of a query's work per request (writes 3x, reads split over ${1 + R} node(s)).`);
+            if (leaderless) notes.push(`No primary: each of ${nodes} node(s) takes its share. A write goes to ${rf} replica(s) but is a cheap log append; a QUORUM read asks ${Math.floor(rf / 2) + 1}. Add nodes to add write capacity.`);
+            else notes.push(`Primary does ${(primaryLoad * 100).toFixed(0)}% of a query's work per request (writes 3x, reads split over ${1 + R} node(s)).`);
           }
         }
       } else if (r === 'queue') {
@@ -1125,7 +1145,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         m = deadline(all, svc!.timeoutMs);
         const late = okShare(all) - okShare(m);
         const atLeast = lowest(all.filter((c) => c.ok));
-        if (last && late > 0.01) st.notes.push(`Requests need ~${fmtMs(mean(all))} on average${atLeast > 1 && Number.isFinite(atLeast) ? ` (at least ${fmtMs(atLeast)})` : ''}, timeout is ${fmtMs(svc!.timeoutMs)}: ${Math.round(late * 100)}% time out.`);
+        if (last && late > 0.01) st.notes.push(`Requests need ~${fmtMs(mean(all.filter((c) => c.ok)))} on average${atLeast > 1 && Number.isFinite(atLeast) ? ` (at least ${fmtMs(atLeast)})` : ''}, timeout is ${fmtMs(svc!.timeoutMs)}: ${Math.round(late * 100)}% time out.`);
       } else if (r === 'source') {
         // a client's view: averaged over everything it sends
         const parts = branches(kids.map((e) => ({ e, w: edgeFlow[e.id] })));

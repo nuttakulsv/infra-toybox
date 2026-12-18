@@ -634,3 +634,37 @@ test('thread-pool work (bcrypt) shares the pod CPU quota with the event loop', (
   const lat = (vCPU: number) => simulate(graph([['u', 'users', { rps: 0.1 }], ['a', 'express', { replicas: 1, vCPU, cryptoMs: 260, timeoutMs: 2000 }]], [['u', 'a']])).nodes.a.latency;
   assert.ok(lat(0.25) > 3 * lat(1), `260 ms of CPU at 25 ms per 100 ms period takes about a second (${lat(0.25)} vs ${lat(1)})`);
 });
+
+test('a process that serves one request at a time holds one connection, whatever its pool size says', () => {
+  const r = simulate(graph([['u', 'users', { rps: 200 }], ['api', 'laravel', { replicas: 10 }], ['db', 'postgres']], [['u', 'api'], ['api', 'db', 3]]));
+  assert.ok(!r.nodes.db.notes.some((x) => /Connection pools want/.test(x)), '10 pods × 8 php-fpm children = 80 connections, under 100');
+});
+
+test("Go's database/sql has no pool cap by default: CPU, not a pool of 10, limits it", () => {
+  const r = simulate(graph([['u', 'users', { rps: 1500 }], ['api', 'go'], ['db', 'postgres']], [['u', 'api'], ['api', 'db', 3]]));
+  assert.equal(r.nodes.api.limit, 'cpu');
+  assert.equal(r.total.errorRate, 0);
+});
+
+test("Tomcat's 200 request threads run at once: a 2 vCPU limit on a big node gets throttled", () => {
+  const r = simulate(graph([['u', 'users', { rps: 700 }], ['n', 'k8s-node', { vCPU: 16, ramGB: 64 }], ['api', 'spring', { replicas: 1, vCPU: 2, ramGB: 2, cpuMs: 2 }, 'n']], [['u', 'api']]));
+  assert.ok((r.nodes.api.runtime?.throttled ?? 0) > 0.1, `throttled ${r.nodes.api.runtime?.throttled}`);
+});
+
+test('Cassandra has no primary: writes are cheaper than reads and nodes add capacity', () => {
+  const cap = (readRatio: number, shards: number) => simulate(graph([['u', 'users', { rps: 100 }], ['db', 'cassandra', { readRatio, shards }]], [['u', 'db']])).nodes.db.capacity;
+  assert.ok(cap(0, 3) > cap(1, 3));
+  assert.ok(Math.abs(cap(0.5, 6) / cap(0.5, 3) - 2) < 0.01);
+});
+
+test('a CDN passes API traffic through unless told to cache it', () => {
+  const r = simulate(graph([['u', 'users', { rps: 1000 }], ['cdn', 'cdn'], ['api', 'go']], [['u', 'cdn'], ['cdn', 'api']]));
+  assert.ok(r.nodes.api.in > 990);
+});
+
+test('notes: a blocked loop is not CPU, and a pool that is not busy is not "running dry"', () => {
+  const r = simulate(graph([['u', 'users', { rps: 10 }], ['a', 'express', { replicas: 2, blockMs: 50 }]], [['u', 'a']]));
+  assert.ok(r.nodes.a.notes.some((x) => /loop blocked/.test(x)));
+  const p = simulate(graph([['u', 'users', { rps: 100 }], ['api', 'go', { dbPool: 2, replicas: 1 }], ['db', 'postgres']], [['u', 'api'], ['api', 'db']]));
+  assert.ok(!p.nodes.api.notes.some((x) => /runs dry/.test(x)));
+});

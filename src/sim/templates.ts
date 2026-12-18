@@ -100,7 +100,7 @@ export const TEMPLATES: Template[] = [
       nodes: [
         toy('users', 'users', 0, 100),
         toy('mobile', 'mobile', 0, 350),
-        toy('static-cdn', 'cdn', 260, 100),
+        toy('static-cdn', 'cdn', 260, 100, { cacheHit: 0.9 }),
         toy('api-gateway', 'apigw-managed', 260, 350),
         box('k8s-cluster', 'k8s-cluster', 520, 0, 600, 830),
         toy('ingress', 'ingress', 40, 350, {}, 'k8s-cluster'),

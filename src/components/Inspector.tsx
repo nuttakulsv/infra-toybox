@@ -85,7 +85,7 @@ function NodePanel({ node, edges, nodes, live, onNodeData, onEdgeData, onDeploy,
             <dt>Success</dt><dd className={st.success < 0.99 ? 'bad' : ''}>{(st.success * 100).toFixed(st.success < 0.999 ? 1 : 0)}%</dd>
             {st.dropped > 0.5 && <><dt>Failing</dt><dd className="bad">{fmt(st.dropped)} rps</dd></>}
             {st.limited > 0.5 && <><dt>429s</dt><dd className="warn">{fmt(st.limited)} rps</dd></>}
-            {st.replicas !== undefined && <><dt>Pods</dt><dd>{st.replicas}{st.pending ? ` (+${st.pending} starting)` : ''}</dd></>}
+            {st.replicas !== undefined && <><dt>Pods</dt><dd>{st.replicas}{st.pending ? ` (+${st.pending} starting)` : ''}{st.unscheduled ? `, ${st.unscheduled} Pending (no room)` : ''}</dd></>}
             {st.mem !== undefined && <><dt>Memory/pod</dt><dd className={st.mem > (st.memCap ?? Infinity) ? 'bad' : ''}>{fmt(st.mem)} / {fmt(st.memCap ?? 0)} MB</dd></>}
             {st.backlog !== undefined && <><dt>Backlog</dt><dd>{fmt(st.backlog)} msgs ({st.lag && st.lag > 0 ? '+' : ''}{fmt(st.lag ?? 0)}/s)</dd></>}
           </dl>
