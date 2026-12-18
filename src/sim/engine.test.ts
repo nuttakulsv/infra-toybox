@@ -20,7 +20,7 @@ test('healthy small system has no errors and sane latency', () => {
   const r = simulate(api('go'));
   assert.ok(r.total.errorRate < 0.001, `errors ${r.total.errorRate}`);
   assert.ok(r.total.latency > 1 && r.total.latency < 20, `latency ${r.total.latency}`);
-  assert.equal(r.edges.e2.rps, 2000); // 2 queries per request
+  assert.ok(Math.abs(r.edges.e2.rps - 2000) < 0.01, `${r.edges.e2.rps}`); // 2 queries per request
 });
 
 test('Go takes more traffic than NestJS on the same box', () => {

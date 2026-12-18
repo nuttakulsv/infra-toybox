@@ -238,3 +238,61 @@ test('the tracer names the real cause of a failure', () => {
   const worst = traceTail(g, simulate(g))!.traces.worst!;
   assert.ok(worst.spans.some((s) => s.note?.includes('error')), JSON.stringify(worst.spans.map((s) => s.note)));
 });
+
+// ---- round 4 ----
+
+test('a database wire with no calls changes nothing', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['app', 'rust'], ['db', 'postgres']], [['u', 'app'], ['app', 'db', 0]]);
+  const r = simulate(g);
+  assert.equal(r.total.errorRate, 0);
+  assert.ok(r.nodes.app.capacity > 1000, `capacity ${r.nodes.app.capacity}`);
+});
+
+test('pools sharing one database settle together', () => {
+  const spec: [string, string, Record<string, Value>?][] = [['db', 'postgres', { vCPU: 1, queryMs: 1, latencyMs: 1, readRatio: 1 }]];
+  const links: [string, string, number?][] = [];
+  for (const s of ['a', 'b', 'c']) {
+    spec.push([`u${s}`, 'users', { rps: 1000 }], [s, 'rust', { replicas: 1, vCPU: 4, dbPool: 10 }]);
+    links.push([`u${s}`, s], [s, 'db']);
+  }
+  const g = graph(spec, links);
+  const r = simulate(g);
+  // the database does ~1000 queries/s; three pools of 10 share it instead of taking turns
+  assert.ok(r.nodes.db.in > 800 && r.nodes.db.in < 1100, `db ${r.nodes.db.in}`);
+  for (const e of ['e1', 'e3', 'e5']) assert.ok(Math.abs(r.edges[e].rps - r.nodes.db.in / 3) < 1, `${e} ${r.edges[e].rps}`);
+  assert.ok(Math.abs(1 - r.total.errorRate - traceTail(g, r)!.okRate) < 0.03);
+  assert.ok(r.nodes.db.latency < 100, `db latency ${r.nodes.db.latency}`);
+});
+
+test('no call is made after the deadline or after an earlier call failed', () => {
+  const g = graph(
+    [['u', 'users', { rps: 100 }], ['app', 'rust', { retries: 5, timeoutMs: 100 }], ['a', 'payment', { latencyMs: 200, errorRate: 1, rateLimit: 0 }], ['b', 'payment', { latencyMs: 1, errorRate: 0, rateLimit: 0 }]],
+    [['u', 'app'], ['app', 'a'], ['app', 'b']],
+  );
+  const r = simulate(g);
+  assert.ok(Math.abs(r.edges.e1.rps - 100) < 1, `a gets ${r.edges.e1.rps}/s`);
+  assert.ok(r.edges.e2.rps < 1, `b gets ${r.edges.e2.rps}/s`);
+});
+
+test('a dead container leaves its host CPU to the others', () => {
+  const g = graph([['ua', 'users', { rps: 1500 }], ['ub', 'users', { rps: 1500 }], ['host', 'docker', { vCPU: 1 }], ['a', 'rust', { replicas: 1, down: true }], ['b', 'rust', { replicas: 1 }]], [['ua', 'a'], ['ub', 'b']]);
+  g.nodes.find((x) => x.id === 'a')!.parentId = 'host';
+  g.nodes.find((x) => x.id === 'b')!.parentId = 'host';
+  const r = simulate(g);
+  assert.ok(r.nodes.b.success > 0.99, `b ok ${r.nodes.b.success}`);
+});
+
+test('a partial wave of parallel queries still has to run', () => {
+  const g = graph([['u', 'users', { rps: 1 }], ['app', 'rust', { parallel: true, dbPool: 2, timeoutMs: 100 }], ['db', 'postgres', { latencyMs: 60, queryMs: 0.01 }]], [['u', 'app'], ['app', 'db', 3]]);
+  const r = simulate(g);
+  assert.ok(r.total.errorRate > 0.95, `three queries over two connections take two 60 ms waves: errors ${r.total.errorRate}`);
+  assert.ok(traceTail(g, r)!.okRate < 0.05);
+});
+
+test('a Kafka consumer group that is offline keeps its messages', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['k', 'kafka'], ['w1', 'worker'], ['w2', 'worker', { down: true }]], [['u', 'k'], ['k', 'w1'], ['k', 'w2']]);
+  let live: Live = {};
+  for (let t = 0; t < 10; t++) live = advance(g, live, simulate(g, { live }), 1);
+  assert.ok(Math.abs((live.k.backlogs?.e2 ?? 0) - 1000) < 20, `offline group is ${live.k.backlogs?.e2} behind`);
+  assert.ok((live.k.backlogs?.e1 ?? 0) < 1, 'the online group keeps up');
+});

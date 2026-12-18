@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Background, BackgroundVariant, Controls, MiniMap, ReactFlow, ReactFlowProvider, addEdge, useEdgesState, useNodesInitialized, useNodesState, useReactFlow, type Connection, type XYPosition } from '@xyflow/react';
 import { CATEGORY_COLOR, KIND, KINDS, fmt, fmtMs, newNodeData, type NodeData } from '@/sim/catalog';
-import { advance, findMax, simulate, upgradeIdeas, type Graph, type Live, type SimResult, type Strategy, type Upgrade } from '@/sim/engine';
+import { advance, findMax, rolloutKey, simulate, upgradeIdeas, type Graph, type Live, type SimResult, type Strategy, type Upgrade } from '@/sim/engine';
 import { TEMPLATES } from '@/sim/templates';
 import { sanitizeDesign } from '@/sim/design';
 import { BoxNodeView, FlowEdgeView, LIMIT_LABEL, MOOD_FACE, SimContext, ToyNodeView, type FlowEdge, type ToyNode } from './parts';
@@ -75,7 +75,7 @@ function App() {
   const [history, setHistory] = useState<Sample[]>([]);
   const [liveRevision, setLiveRevision] = useState(0);
   const [tail, setTail] = useState<Tail | null>(null);
-  const [capacityRequest, setCapacityRequest] = useState<(CapacityRequest & { graphKey: string })>();
+  const [capacityRequest, setCapacityRequest] = useState<(CapacityRequest & { graphKey: string; rollout: string })>();
   const [capacityReply, setCapacityReply] = useState<CapacityReply>();
   const capacityRevision = useRef(0);
   const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
@@ -90,7 +90,9 @@ function App() {
   const selNode = nodes.find((n) => n.selected);
   const selEdge = selNode ? undefined : edges.find((e) => e.selected);
   const overview = !selNode && !selEdge;
-  const activeRequest = capacityRequest?.graphKey === graphKey ? capacityRequest : undefined;
+  // a result holds for the design and the rollout phase it was measured in
+  const rollout = useMemo(() => rolloutKey(graph, live), [graph, live]);
+  const activeRequest = capacityRequest?.graphKey === graphKey && capacityRequest.rollout === rollout ? capacityRequest : undefined;
   const capacity = activeRequest && capacityReply?.revision === activeRequest.revision ? capacityReply : undefined;
   const thinking = !!activeRequest && capacity?.ideas === undefined;
   const maxInfo = capacity ? capacity.max ?? 'none' : undefined;
@@ -218,6 +220,11 @@ function App() {
       clearCapacity();
       return;
     }
+    if (capacityRequest.rollout !== rollout) {
+      clearCapacity();
+      say('The rollout moved on: measure again for the new phase.');
+      return;
+    }
     const { revision, graph: g, live: snapshot } = capacityRequest;
     let worker: Worker | undefined;
     let timer: number | undefined;
@@ -261,7 +268,7 @@ function App() {
       worker?.terminate();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [capacityRequest, graphKey, clearCapacity, say]);
+  }, [capacityRequest, graphKey, rollout, clearCapacity, say]);
 
   // ---- placing things ----
   const absPos = useCallback((id: string): XYPosition => rf.getInternalNode(id)?.internals.positionAbsolute ?? { x: 0, y: 0 }, [rf]);
@@ -357,7 +364,7 @@ function App() {
     else if (selEdge) rf.deleteElements({ edges: [{ id: selEdge.id }] });
   };
   const measure = (g: Graph) => {
-    setCapacityRequest({ revision: ++capacityRevision.current, graph: g, graphKey: JSON.stringify(g), live: liveRef.current });
+    setCapacityRequest({ revision: ++capacityRevision.current, graph: g, graphKey: JSON.stringify(g), rollout: rolloutKey(g, liveRef.current), live: liveRef.current });
     setCapacityReply(undefined);
   };
   const applyIdea = (u: Upgrade) => {
