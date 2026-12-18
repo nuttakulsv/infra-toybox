@@ -49,7 +49,7 @@ test('slow database exhausts Spring threads before CPU', () => {
 });
 
 test('too many pods for max_connections is called out', () => {
-  const r = simulate(api('go', { replicas: 50, dbPool: 10 }));
+  const r = simulate(api('spring', { replicas: 50, dbPool: 10 })); // HikariCP holds its whole pool from startup
   assert.ok(r.nodes.db.notes.some((x) => x.includes('max_connections')), r.nodes.db.notes.join('\n'));
 });
 

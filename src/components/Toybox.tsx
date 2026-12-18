@@ -525,13 +525,13 @@ function App() {
                 <p>
                   before errors rise more than 1% or latency passes 1 s (or doubles, if your system is slow even when idle). Plan for about <b>{fmt(maxInfo.plannedRps)} rps</b>, where every part stays under 70% busy (room for spikes and a lost pod).
                 </p>
-                {maxInfo.backgroundRps !== undefined && (maxInfo.backgroundRps < 1 ? (
+                {maxInfo.backgroundRps !== undefined && (maxInfo.backgroundRps <= 1e-9 ? (
                   <p>
                     Background jobs fail or fall behind at <b>any</b> load: a queue grows without end, or messages go to the dead-letter queue, even though requests succeed. Look at what the consumers call.
                   </p>
                 ) : (
                   <p>
-                    Background work keeps up only to <b>{fmt(maxInfo.backgroundRps)} rps</b>: past that a queue grows without end (or jobs go to the dead-letter queue) even though requests still succeed.
+                    Background work keeps up only to <b>{fmt(maxInfo.backgroundRps, maxInfo.backgroundRps < 10 ? 2 : 0)} rps</b>: past that a queue grows without end (or jobs go to the dead-letter queue) even though requests still succeed.
                   </p>
                 ))}
                 <p>

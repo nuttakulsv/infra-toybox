@@ -216,7 +216,7 @@ function CodePanel({ node, edges, nodes, onNodeData, onEdgeData }: { node: ToyNo
       patch.syncOverAsync = result.syncOverAsync;
       if (result.syncOverAsync) done.push('blocks on async');
     }
-    if (RUNTIMES[node.data.runtime as string]?.model === 'event-loop') {
+    if (RUNTIMES[node.data.runtime as string]?.model === 'event-loop' && RUNTIMES[node.data.runtime as string]?.gc === 'cpython') {
       patch.handlers = result.handlers ?? 'async'; // code that waits properly puts it back
       if (result.handlers) done.push(result.handlers === 'blocking' ? 'sync I/O blocks the loop' : 'def routes on the thread pool');
     }

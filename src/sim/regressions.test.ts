@@ -721,3 +721,39 @@ test('one request at a time per process when sync I/O holds the loop; 40 at a ti
   assert.ok(held.capacity > 8 && held.capacity < 11, `1 process × 1000 / ~100 ms (${held.capacity})`);
   assert.ok(cap('threadpool').capacity > 30 * held.capacity || cap('threadpool').limit === 'cpu');
 });
+
+// ---- round 10 ----
+
+test('a slow consumer at a low rate still falls behind, and background capacity says how far it keeps up', () => {
+  const g = graph([['u', 'users', { rps: 0.5 }], ['q', 'sqs'], ['w', 'worker', { concurrency: 1 }], ['x', 'payment', { latencyMs: 2500, rateLimit: 0, errorRate: 0 }]], [['u', 'q'], ['q', 'w'], ['w', 'x']]);
+  const r = simulate(g);
+  assert.ok(r.nodes.q.notes.some((x) => /too slow/.test(x)));
+  const bg = findMax(g)?.backgroundRps ?? 0;
+  assert.ok(bg > 0.3 && bg < 0.45, `1 job ÷ 2.5 s ≈ 0.4/s (${bg})`);
+});
+
+test('JetStream redelivers a failed message until it works: no dead letters by default', () => {
+  const r = simulate(graph([['u', 'users', { rps: 20 }], ['q', 'nats', { jetstream: true }], ['w', 'worker'], ['x', 'payment', { errorRate: 0.05, rateLimit: 0 }]], [['u', 'q'], ['q', 'w'], ['w', 'x']]));
+  assert.equal(r.nodes.q.dlq, 0);
+  assert.ok(r.nodes.q.notes.some((x) => /redelivers/.test(x)));
+});
+
+test('a RabbitMQ queue lives on one node, a Kafka topic uses at most one broker per partition', () => {
+  const cap = (kind: string, o: Record<string, Value>) => simulate(graph([['u', 'users', { rps: 1 }], ['q', kind, o], ['w', 'worker']], [['u', 'q'], ['q', 'w']])).nodes.q.capacity;
+  assert.equal(cap('rabbitmq', { instances: 3 }), cap('rabbitmq', { instances: 1 }));
+  assert.equal(cap('kafka', { instances: 6, partitions: 1 }), cap('kafka', { instances: 3, partitions: 1 }));
+  assert.ok(cap('kafka', { instances: 3, partitions: 12 }) > 2 * cap('kafka', { instances: 3, partitions: 1 }));
+});
+
+test('the Python handlers setting does nothing on Node', () => {
+  const lat = (runtime: string) => simulate(graph([['u', 'users', { rps: 5 }], ['api', 'express', { replicas: 1, runtime, handlers: 'blocking' }], ['dep', 'payment', { latencyMs: 100, rateLimit: 0, errorRate: 0 }]], [['u', 'api'], ['api', 'dep']])).nodes.api.limit;
+  assert.notEqual(lat('node-express'), 'blocked-loop');
+});
+
+test('max_connections: HikariCP holds its whole pool, lazy pools hold what is in flight and get refused past the room', () => {
+  const dotnet = simulate(graph([['u', 'users', { rps: 50 }], ['api', 'dotnet'], ['db', 'postgres']], [['u', 'api'], ['api', 'db']]));
+  assert.ok(!dotnet.nodes.db.notes.some((x) => /connections/.test(x)), 'Npgsql opens connections as it needs them');
+  const r = simulate(graph([['u', 'users', { rps: 200 }], ['s', 'spring', { replicas: 10 }], ['g', 'go'], ['db', 'postgres']], [['u', 's'], ['u', 'g'], ['s', 'db'], ['g', 'db']]));
+  assert.ok(r.nodes.g.success < 0.1, `10 × 10 Hikari connections leave nothing under 100 - 3 superuser slots (${r.nodes.g.success})`);
+  assert.ok(r.nodes.db.notes.some((x) => /too many clients/.test(x)));
+});

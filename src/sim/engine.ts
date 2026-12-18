@@ -336,12 +336,19 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     const [M, R, rr] = [n(d, 'maxConnections', 100) * n(d, 'shards', 1), n(d, 'readReplicas'), n(d, 'readRatio', 0.8)];
     return M / Math.max(1e-9, 1 - rr + rr / (1 + R));
   };
+  // a database can't hold more queries than it has connections: once max_connections are all busy the queue
+  // inside is that long (the time to work through them), and further connections are refused instead
+  const dbWaitCap = (id: string) => {
+    const d = byId.get(id)!.data;
+    if (role(id) !== 'database' || d.managed || !(S[id].capacity > 0) || !Number.isFinite(S[id].capacity)) return SATURATED_MS;
+    return Math.min(SATURATED_MS, (connBudget(d) * 1000) / S[id].capacity);
+  };
   const isPooledDb = (id: string) => role(id) === 'database' && !byId.get(id)!.data.managed;
   // connections one process of a service can use on each pooled database: its pool, cut down to its share
   // when all pools together want more than max_connections
   const lanesOf = (id: string): Record<string, number> => {
     const out: Record<string, number> = {};
-    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(poolOf(byId.get(id)!.data) * (poolShare.get(db) ?? 1)));
+    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(Math.min(poolOf(byId.get(id)!.data) * (eagerPool(id) ? poolShare.get(db) ?? 1 : 1), lazyCapOf(id, db) / Math.max(1e-9, svcProcs(id)))));
     return out;
   };
   // load a crashed service would get if its callers had not given up on it (keeps crash state from flapping)
@@ -373,13 +380,23 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
 
   // connection budget: if pools together want more than max_connections, each gets a share
   // (only pods that are running hold connections: a down service or a recreate in progress holds none)
+  // a lazy pool that finds no room left under max_connections gets "too many clients" past its share
+  const lazyCapOf = (id: string, db: string) => {
+    const lz = lazyRoom.get(db);
+    return !eagerPool(id) && lz && lz.want > lz.room ? (lz.room * (lazyMine.get(`${id}>${db}`) ?? 0)) / lz.want : Infinity;
+  };
+  const svcProcs = (id: string) => {
+    const d = byId.get(id)!.data;
+    const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
+    const { reps, ph } = podsOf(id);
+    return (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
+  };
   const svcPoolSlots = (id: string) => {
     if (down.has(id)) return 0;
     const d = byId.get(id)!.data;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
     const { reps, ph } = podsOf(id);
     const size = poolOf(d);
-    if (!Number.isFinite(size)) return 0; // an uncapped pool reserves nothing: it holds what is in flight
     return size * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
   };
   // pods that run: Pending ones (no room on their k8s node) serve nothing and hold no connections
@@ -392,16 +409,53 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     const p = scheduled.get(id);
     return p ? { reps: p.reps, ph: { ...ph0, extraPods: p.extra }, pending: p.pending, want } : { reps: want, ph: ph0, pending: 0, want };
   };
-  const poolShare = new Map<string, number>();
+  // HikariCP fills its pool at startup (minimumIdle = maximumPoolSize) and holds it; the other pools open a
+  // connection when a query needs one and close idle ones, so they hold about what is in flight (rate × time
+  // a query holds it). Fixed pools that don't fit get a share; lazy ones that find no room are refused.
+  const eagerPool = (id: string) => ['spring', 'spring-vt'].includes(String(byId.get(id)!.data.runtime));
+  const poolShare = new Map<string, number>(); // fixed-size pools: the part of their size they get
   const poolWant = new Map<string, number>();
+  const lazyRoom = new Map<string, { room: number; want: number; budget: number; idleFixed: number }>();
+  const lazyMine = new Map<string, number>(); // service>db -> connections in flight
+  const poolCallers = new Map<string, string[]>();
   for (const x of g.nodes) {
     if (role(x.id) !== 'database' || x.data.managed) continue;
-    const callers = new Set(edges.filter((e) => e.target === x.id && role(e.source) === 'service' && calls(e) > 0).map((e) => e.source));
-    const want = [...callers].reduce((s, id) => s + svcPoolSlots(id), 0);
-    const max = connBudget(x.data);
-    poolWant.set(x.id, want);
-    poolShare.set(x.id, want > max ? max / want : 1);
+    poolCallers.set(x.id, [...new Set(edges.filter((e) => e.target === x.id && role(e.source) === 'service' && calls(e) > 0).map((e) => e.source))]);
   }
+  const sharePools = (it: number) => {
+    for (const [db, callers] of poolCallers) {
+      const x = byId.get(db)!;
+      let fixed = 0;
+      let fixedBusy = 0;
+      let lazy = 0;
+      for (const id of callers) {
+        const link = dbCallsOf.get(id)?.get(db);
+        // (time a query holds its connection: the round trip and the database's own work; queueing in front of
+        // a busy database is already in the pool solve, and counting it here makes pools and queue chase)
+        const answer = n(x.data, 'latencyMs', 1) + (queueOf.get(db)?.sMs ?? n(x.data, 'queryMs', 0.2));
+        // (from the queries it tries to send, so a pool that gets refused still shows what it wanted)
+        const busy = link ? (S[id].in * link.calls * (answer + hop.get(link.edges[0])!)) / 1000 : 0;
+        if (eagerPool(id)) {
+          fixed += svcPoolSlots(id);
+          fixedBusy += busy;
+        } else {
+          // (a request that sends its queries in parallel needs that many connections at the same moment)
+          const burst = byId.get(id)!.data.parallel && (link?.calls ?? 1) > 1 && busy > 0 ? link!.calls : 0;
+          // (the first passes still carry start-up numbers, so wait for them to settle, then move half a step)
+          const now = it < 3 ? 0 : Math.min(svcPoolSlots(id), Math.max(busy, burst));
+          const was = lazyMine.get(`${id}>${x.id}`);
+          const mine = it <= 3 || was === undefined ? now : 0.5 * (was + now);
+          lazyMine.set(`${id}>${x.id}`, mine);
+          lazy += mine;
+        }
+      }
+      // Postgres keeps superuser_reserved_connections (3) out of max_connections on every server
+      const max = Math.max(1, connBudget(x.data) - (x.data.kind === 'postgres' ? 3 * n(x.data, 'shards', 1) : 0));
+      poolWant.set(x.id, fixed + lazy);
+      poolShare.set(x.id, fixed > max ? max / fixed : 1);
+      lazyRoom.set(x.id, { room: Math.max(0, max - fixed), want: lazy, budget: max, idleFixed: Math.max(0, Math.min(fixed, max) - fixedBusy) });
+    }
+  };
 
   // calls from each service to each pooled database, summed over parallel edges
   const dbCallsOf = new Map<string, Map<string, { calls: number; hop: number; edges: string[] }>>();
@@ -463,6 +517,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     const last = it === ITERATIONS - 1 || settled;
     const lam = new Map(g.nodes.map((x) => [x.id, 0]));
     prevFlow = { ...edgeFlow };
+    sharePools(it); // lazy pools hold what the last pass had in flight
     for (const e of edges) edgeFlow[e.id] = 0;
     for (const id of order) {
       if (role(id) === 'source' && !down.has(id)) lam.set(id, n(byId.get(id)!.data, 'rps') * scale);
@@ -558,7 +613,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const ownThreads = rt.model === 'threads' || rt.model === 'sync';
         // event-loop code that waits the wrong way: a sync client stops the loop for the whole round trip (one
         // request at a time per process); plain def routes run in Starlette's thread pool (40 per process)
-        const io = rt.model === 'event-loop' ? String(d.handlers ?? 'async') : 'async';
+        const io = rt.model === 'event-loop' && rt.gc === 'cpython' ? String(d.handlers ?? 'async') : 'async';
         const loopHeld = io === 'blocking';
         const pooled = io === 'threadpool';
         const threaded = ownThreads || pinned || starving || jobs > 0 || loopHeld || pooled;
@@ -616,7 +671,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             continue;
           }
           // sequential queries hold one connection at a time, so busy connections never exceed request slots
-          const conns = Math.min(poolOf(d) * workers * up * (poolShare.get(db) ?? 1), d.parallel ? Infinity : slots * up);
+          const conns = Math.min(poolOf(d) * workers * up * (eagerPool(id) ? poolShare.get(db) ?? 1 : 1), lazyCapOf(id, db), d.parallel ? Infinity : slots * up);
           const q = queueOf.get(db);
           // what limits it elsewhere (CPU, its other databases) limits what it can push here
           let want = Math.min(lamLoad, cpuCap0, poolCap);
@@ -635,7 +690,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             const pools = [...users.values()];
             const pooledIn = pools.reduce((a, u) => a + u.edges.reduce((b, eid) => b + (prevFlow[eid] ?? 0), 0), 0);
             const other = Math.max(0, S[db].in - pooledIn); // traffic from elsewhere, taken as given
-            const waitAt = (load: number) => (q && q.sMs > 0 ? queueWait(load / q.queues, q.mu / q.queues, q.servers, q.sMs, SATURATED_MS) : 0);
+            const waitAt = (load: number) => (q && q.sMs > 0 ? queueWait(load / q.queues, q.mu / q.queues, q.servers, q.sMs, dbWaitCap(db)) : 0);
             const sent = (load: number) => {
               const w = waitAt(load);
               return other + pools.reduce((a, u) => a + perReq(u, rest, w) * Math.min(pushes(u, rest, w), capOf(u, rest, w)), 0);
@@ -775,7 +830,10 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           if ((limit as Limit) === 'db-pool' && lamIn > 0.9 * mu) notes.push(`DB pool runs dry: connections are held for every query round trip. A slow database shows up here first.`);
           if (loopHeld) notes.push(`Sync I/O in async handlers: the loop waits out every call, so each of ${fmt(workers)} process(es) serves one request at a time, held ${fmtMs(holdMs)} ⇒ ${fmt((slots * up * 1000) / holdMs)} rps. Use an async client (httpx.AsyncClient, asyncpg) or plain def routes.`);
           else if (pooled) notes.push(`Plain def routes run in the thread pool: 40 threads × ${fmt(workers)} process(es) per pod, each held ${fmtMs(holdMs)} ⇒ ${fmt((slots * up * 1000) / holdMs)} rps (Little's law). The GIL still lets one thread at a time run Python.`);
-          else if (jobs > 0) notes.push(`${fmt(slots)} jobs at once per pod, each taking ${fmtMs(holdMs)} ⇒ ${fmt((slots * up * 1000) / holdMs)} jobs/s (Little's law). Raise concurrency or add pods.`);
+          else if (jobs > 0) {
+            const rate = (slots * up * 1000) / holdMs;
+            notes.push(`${fmt(slots)} job(s) at once per pod, each taking ${fmtMs(holdMs)} ⇒ ${fmt(rate, rate < 10 ? 2 : 0)} jobs/s (Little's law). Raise concurrency or add pods.`);
+          }
           else if (threaded && Number.isFinite(slots)) notes.push(`${fmt(slots)} request slots per pod, each held ${fmtMs(holdMs)} ⇒ ${fmt((slots * up * 1000) / holdMs)} rps (Little's law)`);
           if (pinned) notes.push(`Virtual threads pinned by synchronized + blocking I/O: only ${slots} carrier threads per pod. Upgrade to JDK 24+ (JEP 491) or use ReentrantLock.`);
           if (starving && (limit as Limit) === 'threads') notes.push(`Thread pool starvation: blocked .Result/.Wait() calls hold all ${fmt(slots)} pool threads. The pool adds a few threads per second; make the call path async.`);
@@ -819,19 +877,26 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           queues = (1 + R) * shards;
           cv = ondisk ? 1.2 : 0.8; // disk reads and the odd slow plan make databases spiky
           tighten(((leaderless ? 1 : shards) * perNode) / Math.max(primaryLoad, replicaLoad), ondisk ? 'disk' : 'cpu'); // (leaderless load is already per node)
-          const maxConn = connBudget(d);
+          const lzr = lazyRoom.get(id);
+          // connections that can carry a query: max_connections less the superuser slots and the idle part of
+          // the fixed pools (idle or not, each one is a backend process that counts)
+          const maxConn = lzr ? Math.max(1, lzr.budget - lzr.idleFixed) : connBudget(d);
           tighten((maxConn * 1000) / (n(d, 'latencyMs', 1) + sMs), 'max-connections');
           st.cpu = leaderless ? Math.min((lamIn * sMs * clusterWork) / 1000, n(d, 'vCPU', 1) * nodes) : Math.min((lamIn * sMs * primaryLoad) / 1000, n(d, 'vCPU', 1) * shards) + (R ? (lamIn * sMs * replicaLoad * R) / 1000 : 0);
           st.cpuCap = servers * queues;
           if (last) {
             if (ondisk) notes.push(`Hot data ${n(d, 'workingSetGB')} GB does not fit in ${n(d, 'ramGB')} GB RAM: queries hit disk (~4x slower). Add RAM before CPU.`);
-            if ((poolShare.get(id) ?? 1) < 1) notes.push(`Connection pools want ${fmt(poolWant.get(id)!)} connections, max_connections is ${fmt(maxConn)}: put PgBouncer/ProxySQL in front or shrink pools.`);
+            if ((poolShare.get(id) ?? 1) < 1) notes.push(`Fixed-size pools (HikariCP) want ${fmt(poolWant.get(id)!)} connections, ${fmt(lzr?.budget ?? connBudget(d))} are free under max_connections: put PgBouncer/ProxySQL in front or shrink pools.`);
+            if (lzr && lzr.want > lzr.room + 0.01) notes.push(`Pools need ${fmt(lzr.want, lzr.want < 10 ? 1 : 0)} more connections but only ${fmt(lzr.room)} are left after fixed-size pools and superuser slots: the rest get "too many clients" errors. Put PgBouncer in front or cap the pools.`);
             if (leaderless) notes.push(`No primary: each of ${nodes} node(s) takes its share. A write goes to ${rf} replica(s) but is a cheap log append; a QUORUM read asks ${Math.floor(rf / 2) + 1}. Add nodes to add write capacity.`);
             else notes.push(`Primary does ${(primaryLoad * 100).toFixed(0)}% of a query's work per request (writes 3x, reads split over ${1 + R} node(s)).`);
           }
         }
       } else if (r === 'queue') {
-        tighten(n(d, 'perInstance', 10000) * n(d, 'instances', 1), 'instances');
+        // a RabbitMQ queue is one process on one node (more nodes add availability, not speed); a Kafka
+        // partition has one leader broker, so a topic uses at most as many brokers as it has partitions
+        const brokers = d.kind === 'rabbitmq' ? 1 : d.kind === 'kafka' ? Math.min(n(d, 'instances', 1), Math.max(1, n(d, 'partitions', 1))) : n(d, 'instances', 1);
+        tighten(n(d, 'perInstance', 10000) * brokers, 'instances');
       } else if (r === 'external') {
         if (n(d, 'rateLimit') > 0) tighten(n(d, 'rateLimit'), 'rate-limit');
       }
@@ -853,7 +918,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       st.limit = limit;
       const svc = svcInfo.get(id);
       const muQ = muQueue ?? mu;
-      const cap = r === 'service' ? (svc?.timeoutMs ?? SATURATED_MS) : SATURATED_MS;
+      const cap = r === 'service' ? (svc?.timeoutMs ?? SATURATED_MS) : dbWaitCap(id);
       const wait = sMs > 0 ? queueWait(Math.min(admitted, served + 1e-9) / queues, muQ / queues, servers, sMs, cap) : 0;
       // a wait that hit the cap is a saturated queue whatever rho says (keeps its shape from flipping at rho = 1)
       const full = (rho: number, w: number) => (w >= cap - 1e-9 ? Math.max(1, rho) : rho);
@@ -986,7 +1051,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // visibility timeout, up to maxReceives deliveries, then goes to the dead-letter queue
         // a stored stream (Kafka, JetStream) doesn't commit a failed record either: it is retried while its
         // partition waits, then skipped or sent to a dead-letter topic. Core NATS just drops it.
-        const N = stored ? Math.max(1, Math.round(n(d, 'maxReceives', 1))) : 1;
+        // (JetStream's MaxDeliver is unlimited by default: a failed message comes back after AckWait until it works)
+        const N = !stored ? 1 : d.kind === 'nats' ? Infinity : Math.max(1, Math.round(n(d, 'maxReceives', 1)));
         const failOf = (es: SimEdge[], key: string) => {
           const fails = es.length ? es.reduce((a, e) => a + (1 - S[e.target].success), 0) / es.length : 0;
           const was = redeliver.get(key);
@@ -994,7 +1060,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           redeliver.set(key, q);
           return q;
         };
-        const ampOf = (q: number) => (N <= 1 ? 1 : q >= 1 ? N : (1 - q ** N) / (1 - q)); // deliveries per message
+        const ampOf = (q: number) => (N <= 1 ? 1 : q >= 1 ? N : Number.isFinite(N) ? (1 - q ** N) / (1 - q) : 1 / (1 - q)); // deliveries per message
         const qShared = d.fanout ? 0 : failOf(consumers, id);
         // Kafka hands each partition to one consumer of a group, which works through it in order
         const partitions = d.kind === 'kafka' ? Math.max(1, n(d, 'partitions', 1)) : Infinity;
@@ -1022,7 +1088,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           const take = Math.min(pull, (part + waiting / DRAIN_SEC) * amp); // deliveries, redeliveries included
           if (partCap < S[e.target].capacity * 0.95 && take >= pull - 1e-6 && part + waiting > 0) partBound = { cap: partCap * (d.fanout ? 1 : consumers.length), lat: perMsg };
           finished += take / amp;
-          dlq += (take / amp) * q ** N;
+          if (Number.isFinite(N)) dlq += (take / amp) * q ** N;
           if (q > 0.01 && (!worst || q > worst.q)) worst = { q, name: byId.get(e.target)!.data.name as string, amp };
           if (stored) lagBy[key] = (lagBy[key] ?? 0) + part - take / amp; // in messages: a message is one, however often it is tried
           else lost += part - take;
@@ -1038,7 +1104,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         if (last && lost > 0.5) st.notes.push(`Core NATS keeps nothing: ${fmt(lost)} msg/s reach no subscriber (offline or too slow) and are lost. JetStream stores them.`);
         st.dlq = dlq;
         if (last && worst && d.kind === 'kafka') st.notes.push(`${Math.round(worst.q * 100)}% of ${worst.name}'s records fail: each is retried while its partition waits (${worst.amp.toFixed(1)}x on average)${dlq > 0.05 ? `, then ${fmt(dlq)}/s are skipped or sent to a dead-letter topic` : ''}.`);
-        else if (last && worst && worst.amp > 1.01) st.notes.push(`${Math.round(worst.q * 100)}% of deliveries fail: those messages come back after the visibility timeout, so each is tried ${worst.amp.toFixed(1)}x on average${dlq > 0.05 ? `, and ${fmt(dlq)}/s end in the dead-letter queue` : ''}.`);
+        else if (last && worst && !Number.isFinite(N)) st.notes.push(`${Math.round(worst.q * 100)}% of ${worst.name}'s deliveries fail: JetStream redelivers each after AckWait until it works (no dead-letter by default), ${worst.q >= 1 ? 'so nothing ever finishes' : `${(1 / (1 - worst.q)).toFixed(1)}x deliveries per message`}.`);
+        else if (last && worst && worst.amp > 1.01) st.notes.push(`${Math.round(worst.q * 100)}% of deliveries fail: those messages come back after the visibility timeout, so each is tried ${worst.amp.toFixed(worst.amp < 1.1 ? 2 : 1)}x on average${dlq > 0.05 ? `, and ${fmt(dlq)}/s end in the dead-letter queue` : ''}.`);
         else if (last && worst && !stored) st.notes.push(`${Math.round(worst.q * 100)}% of messages fail at ${worst.name} and are gone: core NATS delivers at most once.`);
         if (last && partBound) st.notes.push(`${fmt(partitions)} partition(s): a consumer group works on at most ${fmt(partitions)} messages at once, ${fmtMs(partBound.lat)} each ⇒ ${fmt(partBound.cap)} msg/s. Add partitions (more consumers than partitions sit idle).`);
         if (last && !open && (bl['*'] ?? Math.max(0, ...Object.values(bl))) > 0) st.notes.push('The broker is down: nothing is delivered, stored messages wait for it.');
@@ -1239,7 +1306,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     if (inCycle.includes(x.id)) st.notes.push('Part of a loop: traffic on the edge that closes the loop is ignored.');
     if (silent.has(x.id) && role(x.id) !== 'group' && st.in > 0) st.notes.push('Its machine is down, so nothing answers (no RST): every caller waits out its own timeout, holding a thread or connection meanwhile. Short connect timeouts and a circuit breaker stop it spreading.');
     st.silent = silent.has(x.id) || undefined;
-    if (r === 'queue' && (st.lag ?? 0) > 0.5) st.notes.push(`Consumers are too slow: backlog grows ${fmt(st.lag!)} msg/s.`);
+    // a queue only keeps up if work arrives slower than it leaves: any steady lag grows without end
+    if (r === 'queue' && (st.lag ?? 0) > Math.max(1e-6, 0.01 * st.in)) st.notes.push(`Consumers are too slow: backlog grows ${fmt(st.lag!, st.lag! < 10 ? 2 : 0)} msg/s (${fmt(st.lag! * 3600)} an hour).`);
   }
   const groups: Record<string, GroupStats> = {};
   for (const x of g.nodes) {
@@ -1434,7 +1502,7 @@ function healthyFor(g: Graph, live: Live) {
 }
 // work handed to a queue: a backlog that grows forever, or jobs that end in the dead-letter queue, is not a
 // load the system can keep up with, even while every request gets its 202
-const keepsUp = (r: SimResult) => Object.values(r.nodes).every((s) => (s.lag ?? 0) <= Math.max(0.5, 0.01 * s.in) && (s.dlq ?? 0) <= Math.max(0.05, 0.01 * s.in));
+const keepsUp = (r: SimResult) => Object.values(r.nodes).every((s) => (s.lag ?? 0) <= Math.max(1e-6, 0.01 * s.in) && (s.dlq ?? 0) <= Math.max(1e-6, 0.01 * s.in));
 const atBreak = (g: Graph, live: Live, sat: number) => simulate(g, { scale: sat * 1.05 + 1e-9, live });
 
 export function findMax(g: Graph, live: Live = {}) {
@@ -1498,7 +1566,7 @@ export function upgradeIdeas(g: Graph, live: Live = {}, max = findMax(g, live)):
       has('workers') && twice('vCPU') && twice('workers') ? { ...twice('vCPU'), ...twice('workers') } : undefined,
       twice('threads'),
       twice('dbPool'),
-      twice('instances'),
+      d.kind === 'rabbitmq' ? undefined : d.kind === 'kafka' && n(d, 'instances', 1) >= n(d, 'partitions', 1) ? twice('partitions') : twice('instances'),
       twice('maxConnections'),
       up('readReplicas', n(d, 'readReplicas') + 1),
       twice('shards'),
