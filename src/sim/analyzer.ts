@@ -245,7 +245,20 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
   const lines = sourceLines(rawLines);
   const language = detectLanguage(lines.map(line => line.text).join('\n'));
   const result: CodeAnalysis = { language, cpuMs: 0, dbCalls: 0, cacheCalls: 0, httpCalls: 0, publishes: 0, waitMs: 0, blockMs: 0, cryptoMs: 0, syncOverAsync: false, pinned: false, findings: [] };
-  const asyncPython = /\basync\s+def\b/.test(lines.map((l) => l.text).join('\n'));
+  // Python: is this line inside an `async def` (the nearest def above it with less indentation)?
+  const indent = (i: number) => rawLines[i].length - rawLines[i].trimStart().length;
+  const inAsyncDef = (i: number) => {
+    let level = indent(i);
+    for (let j = i - 1; j >= 0; j--) {
+      if (!rawLines[j].trim() || indent(j) >= level) continue;
+      const m = /^\s*(async\s+)?def\b/.exec(lines[j].text);
+      if (m) return !!m[1];
+      level = indent(j);
+    }
+    return false;
+  };
+  // which `sleep` a bare sleep(...) is: from time (blocks) or from asyncio (a coroutine)
+  const fromTime = /^\s*from\s+time\s+import\b[^#\n]*\bsleep\b/m.test(rawLines.join('\n'));
   let synchronizedLine = 0; // first blocking call inside a synchronized block or method
   let syncPending = 0;       // saw `synchronized`, its { has not opened yet
   let syncDepth = 0;
@@ -333,8 +346,11 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
       const name = match[0].slice(0, -1).trim();
       const duration = waitDuration(text, match.index + match[0].length, name, language);
       const ms = Number.isFinite(duration) ? duration : 100;
-      // time.sleep inside async def doesn't yield: the whole event loop stops for it (asyncio.sleep yields)
-      if (language === 'python' && asyncPython && (name === 'time.sleep' || name === 'sleep')) {
+      // time.sleep inside async def doesn't yield: the whole event loop stops for it (an awaited
+      // asyncio.sleep, or a sleep imported from asyncio, yields)
+      const awaited = /\bawait\s+$/.test(text.slice(0, match.index));
+      const blocking = name === 'time.sleep' || (name === 'sleep' && fromTime);
+      if (language === 'python' && blocking && !awaited && inAsyncDef(index)) {
         result.blockMs += ms;
         add('bad', `time.sleep in an async handler blocks the event loop for ${ms} ms: nothing else runs meanwhile. Use await asyncio.sleep`, line);
       } else {

@@ -49,6 +49,7 @@ export type NodeStats = {
   pending?: number;
   lag?: number;      // msg/s the backlog grows by (negative = draining)
   lagBy?: Record<string, number>; // per subscription ('*' = shared work queue)
+  dlq?: number;      // msg/s that use up their deliveries and go to the dead-letter queue
   backlog?: number;
   newShare?: number; // share of traffic on the new version during a deploy
   surge?: number;    // extra pods alive during a rollout
@@ -82,8 +83,9 @@ export type TailParams = {
   throttle?: { prob: number; maxMs: number }; // CFS quota throttling
   cold?: { share: number; factor: number };    // share of pods still warming up, and their speed
   pool?: { svcMs: number; c: number; rho: number; waitMs: number }; // Node/Bun thread pool (bcrypt, zlib) per process
-  conn?: { c: number; rho: number; waitMs: number }; // waiting for a database connection, per pod
+  conn?: { c: number; rho: number; waitMs: number; db?: string; fail?: number }; // waiting for a database connection, per query to `db` (`fail`: never gets one in time)
   slot?: { c: number; rho: number; waitMs: number }; // waiting for a request thread, per pod
+  quotaMs?: number; // CPU a thread gets per 100 ms CFS period, when the pod has less than one vCPU
   fail: number;     // chance this node itself fails a request (overload, 429, errors, bad deploy)
   timeoutMs?: number;
   resumes?: number; // times a request wakes up here (start + each call it makes)
@@ -96,6 +98,7 @@ export type SimResult = { nodes: Record<string, NodeStats>; edges: Record<string
 const SATURATED_MS = 5000; // what "the queue is full" feels like for nodes without a timeout
 const ITERATIONS = 60;
 const CALL_CPU_MS = 0.05; // Go-equivalent CPU per outgoing call (driver, serialization)
+const CFS_PERIOD_MS = 100;
 const DRAIN_SEC = 1; // consumers with spare capacity work a backlog down over about this long
 
 const n = (d: NodeData, k: string, dflt = 0) => {
@@ -113,6 +116,50 @@ export function queueWait(lam: number, mu: number, c: number, sMs: number, cap =
 }
 
 /** k8s defaults: maxSurge 25% rounded up, maxUnavailable 25% rounded down; each round replaces surge + unavailable pods. */
+/** The k8s scheduler: a pod lands on a node only where its CPU and memory requests fit (request = limit
+ *  when only a limit is set). A pod that doesn't fit stays Pending: it serves nothing and holds nothing.
+ *  For each service on a k8s node: how many replicas run, and how many rollout pods on top (they come
+ *  later, so every service's replicas are placed first). */
+export function placement(g: Graph, live: Live): Map<string, { reps: number; extra: number; pending: number; node: string }> {
+  const byId = new Map(g.nodes.map((x) => [x.id, x]));
+  const nodeOf = (id: string) => {
+    for (let p = byId.get(id)?.parentId, i = 0; p && i < 50; p = byId.get(p)?.parentId, i++) if (byId.get(p)?.data.kind === 'k8s-node') return p;
+  };
+  const free = new Map<string, { cpu: number; mem: number }>();
+  const svcs: { id: string; node: string; cpu: number; mem: number; reps: number; extra: number }[] = [];
+  for (const y of g.nodes) {
+    const node = nodeOf(y.id);
+    if (!node) continue;
+    const room = free.get(node) ?? { cpu: n(byId.get(node)!.data, 'vCPU', 1), mem: n(byId.get(node)!.data, 'ramGB', 1) * 1024 };
+    free.set(node, room);
+    const role = KIND[y.data.kind]?.role;
+    if (role === 'service') {
+      const rt = RUNTIMES[y.data.runtime as string] ?? RUNTIMES.go;
+      const reps = live[y.id]?.replicas ?? n(y.data, 'replicas', 1);
+      svcs.push({ id: y.id, node, cpu: n(y.data, 'vCPU', 1), mem: n(y.data, 'ramGB', 1) * 1024, reps, extra: deployPhase(live[y.id]?.deploy, reps, rt.startupSec).extraPods });
+    } else if (role === 'database') {
+      const k = (1 + n(y.data, 'readReplicas')) * n(y.data, 'shards', 1);
+      room.cpu -= n(y.data, 'vCPU', 1) * k;
+      room.mem -= n(y.data, 'ramGB', 1) * 1024 * k;
+    } else if (role !== 'group') room.mem -= 256;
+  }
+  const out = new Map<string, { reps: number; extra: number; pending: number; node: string }>();
+  const place = (x: (typeof svcs)[number], want: number) => {
+    const room = free.get(x.node)!;
+    const k = Math.max(0, Math.min(want, Math.floor(room.cpu / Math.max(1e-9, x.cpu) + 1e-9), Math.floor(room.mem / Math.max(1e-9, x.mem) + 1e-9)));
+    room.cpu -= k * x.cpu;
+    room.mem -= k * x.mem;
+    return k;
+  };
+  for (const x of svcs) out.set(x.id, { reps: place(x, x.reps), extra: 0, pending: 0, node: x.node });
+  for (const x of svcs) {
+    const o = out.get(x.id)!;
+    o.extra = place(x, x.extra);
+    o.pending = x.reps - o.reps + x.extra - o.extra;
+  }
+  return out;
+}
+
 function rollingPlan(replicas: number) {
   const unavail = Math.floor(replicas * 0.25);
   const surge = Math.max(1, Math.ceil(replicas * 0.25));
@@ -165,7 +212,10 @@ export function deployPhase(dep: Deploy | undefined, replicas: number, startupSe
 function podsReady(strategy: Strategy, t0: number, t1: number, replicas: number, s: number): number {
   const crossed = (at: number) => t0 < at && t1 >= at;
   if (strategy === 'recreate' || strategy === 'blue-green') return crossed(s) ? replicas : 0;
-  if (strategy === 'canary') return (crossed(s) ? 1 : 0) + (crossed(s + 60) ? replicas - 1 : 0);
+  if (strategy === 'canary') {
+    const pods = (w: number) => Math.max(1, Math.ceil(w * replicas)); // as in deployPhase
+    return (crossed(s) ? pods(0.1) : 0) + (crossed(s + 30) ? pods(0.5) - pods(0.1) : 0) + (crossed(s + 60) ? Math.max(0, replicas - pods(0.5)) : 0);
+  }
   const { batch, rounds } = rollingPlan(replicas);
   let k = 0;
   for (let i = 1; i <= rounds; i++) if (crossed(i * s)) k += Math.min(batch, replicas - (i - 1) * batch);
@@ -261,11 +311,11 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     }
     return [...m.values()].map((x) => ({ m: edgeMix(x.e), w: x.w }));
   };
-  // max_connections is per server, and replicas only take reads: the writes in a mix all need primary
-  // connections, so the mix gets at most primary / write share, however many replicas there are
+  // max_connections is per server, and replicas only take reads: the primary holds every write plus its
+  // share of the reads, so the mix gets at most primary / (that share), however many replicas there are
   const connBudget = (d: NodeData) => {
     const [M, R, rr] = [n(d, 'maxConnections', 100) * n(d, 'shards', 1), n(d, 'readReplicas'), n(d, 'readRatio', 0.8)];
-    return M * Math.min(1 + R, 1 / Math.max(1e-9, 1 - rr));
+    return M / Math.max(1e-9, 1 - rr + rr / (1 + R));
   };
   const isPooledDb = (id: string) => role(id) === 'database' && !byId.get(id)!.data.managed;
   // connections one process of a service can use on each pooled database: its pool, cut down to its share
@@ -304,9 +354,18 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     if (down.has(id)) return 0;
     const d = byId.get(id)!.data;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
-    const reps = live[id]?.replicas ?? n(d, 'replicas', 1);
-    const ph = deployPhase(live[id]?.deploy, reps, rt.startupSec);
+    const { reps, ph } = podsOf(id);
     return n(d, 'dbPool', 10) * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
+  };
+  // pods that run: Pending ones (no room on their k8s node) serve nothing and hold no connections
+  const scheduled = placement(g, live);
+  const podsOf = (id: string) => {
+    const d = byId.get(id)!.data;
+    const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
+    const want = live[id]?.replicas ?? n(d, 'replicas', 1);
+    const ph0 = deployPhase(live[id]?.deploy, want, rt.startupSec);
+    const p = scheduled.get(id);
+    return p ? { reps: p.reps, ph: { ...ph0, extraPods: p.extra }, pending: p.pending, want } : { reps: want, ph: ph0, pending: 0, want };
   };
   const poolShare = new Map<string, number>();
   const poolWant = new Map<string, number>();
@@ -364,11 +423,12 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const share = new Map<string, Map<string, number>>(); // router/cache/queue split shares per edge
   const redeliver = new Map<string, number>(); // work queue: share of deliveries that fail, damped
   const ownMs = new Map<string, number>();
-  const workShape = new Map<string, { sMs: number; cv: number; poolMs: number }>(); // service time and its variability
+  const workShape = new Map<string, { sMs: number; cv: number; poolMs: number; stretch: number }>(); // service time and its variability
   const svcInfo = new Map<string, { sMs: number; holdMs: number; timeoutMs: number; newShare: number; badRate: number }>();
-  type Lanes = { c: number; holdMs: number; share: number };
-  const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: Lanes; slot?: Lanes }>();
+  type Lanes = { c: number; holdMs: number; share: number; db?: string; fail?: number; per?: number }; // per: waits a request pays
+  const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: Lanes; slot?: Lanes; quotaMs?: number }>();
   const queuesOf = new Map<string, { c: number; rho: number; wait: number }[]>(); // every queue in a node's own time
+  const connOf = new Map<string, { c: number; rho: number; waitMs: number; db?: string; fail?: number }>(); // the wait for a connection, paid by each query
 
   // Passes until nothing moves any more (or ITERATIONS), then one last pass that also writes the notes.
   let settled = false;
@@ -446,8 +506,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       } else if (r === 'service') {
         const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
         const lv = live[id] ?? {};
-        const reps = lv.replicas ?? n(d, 'replicas', 1);
-        const ph = deployPhase(lv.deploy, reps, rt.startupSec);
+        const { reps, ph, pending } = podsOf(id);
+        if (last && pending > 0) notes.push(`${pending} pod(s) Pending: ${byId.get(scheduled.get(id)!.node)!.data.name} has no room left for another ${fmt(n(d, 'vCPU', 1), 2)} vCPU / ${fmt(n(d, 'ramGB', 1), 2)} GB request.`);
         const workers = rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1));
         const vcpu = n(d, 'vCPU', 1);
         const cores = rt.allCores ? vcpu : Math.min(vcpu, workers);
@@ -489,7 +549,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const cpuCap0 = Math.min((cores * upEff * 1000 * cont) / appMs, onPool ? (vcpu * upEff * 1000 * cont) / (appMs + crypto) : Infinity);
         let dbCap = Infinity;
         let dbShiftMs = 0; // how much longer (or shorter) queries take at the solved database wait than last pass
-        let conn: { c: number; holdMs: number; share: number } | undefined;
+        let conn: Lanes | undefined;
         const capsBefore = dbCapOf.get(id) ?? new Map<string, number>();
         const capsNow = new Map<string, number>();
         const tLeft = Math.max(1, n(d, 'timeoutMs', 10000) - (holdEst - depMs)); // time a request has for its calls
@@ -541,15 +601,23 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             dbWait.set(db, solved);
           }
           const cap = capOf(me, rest, solved.w);
-          capsNow.set(db, cap);
+          // when only some requests query (cache misses), the pool can't turn the rest away at the door: the
+          // ones that query and find it full wait for a connection until they time out, the others never notice
+          const some = Math.min(1, me.reach * Math.min(1, x.calls)) < 0.999;
+          const overflow = some && want > cap ? 1 - cap / want : 0;
+          capsNow.set(db, some ? Infinity : cap);
           // the queries a request gets through before its deadline at that wait: the load the solve assumed
           // (the latency mixtures from the last pass would lag behind and make load and wait swing)
           const sends = perReq(me, rest, solved.w);
-          for (const eid of x.edges) dbSends.set(eid, (sends * calls(byEdge.get(eid)!)) / x.calls);
-          dbCap = Math.min(dbCap, cap);
+          for (const eid of x.edges) dbSends.set(eid, (sends * (1 - overflow) * calls(byEdge.get(eid)!)) / x.calls);
+          if (!some) dbCap = Math.min(dbCap, cap);
           const holdMs = holdDb(me, rest, solved.w); // connection time per request
           dbShiftMs += holdMs - holdDb(me, rest, me.w0);
-          if (!conn || conns / holdMs < (conn.c * up) / conn.holdMs) conn = { c: conns / up, holdMs, share: 1 / up };
+          // each query takes a connection from the pool and gives it back (database/sql, pg Pool, Hikari), so
+          // the wait is per query: requests that make none (cache hits) never wait
+          const perQ = Math.max(1e-9, sends);
+          if (!conn || conns / holdMs < conn.c / (conn.holdMs * conn.share)) conn = { c: conns / up, holdMs: holdMs / perQ, share: perQ / up, db, fail: overflow, per: perQ };
+          if (last && overflow > 0.005) notes.push(`Pool to ${byId.get(db)!.data.name} is full: ${Math.round(overflow * 100)}% of the requests that query wait for a connection until they time out. The rest (cache hits) are fine.`);
         }
         dbCapOf.set(id, capsNow);
         // async runtimes keep a request in memory while it waits for a connection or the libuv pool
@@ -578,7 +646,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         sMs = appMs + gcMs;
         cv = Math.sqrt(rt.cv ** 2 + 0.05);
         pauses = rv.pauses;
-        throttle = rv.throttle;
+        throttle = vcpu < 1 ? undefined : rv.throttle; // under one core, the quota stretch below covers it
         servers = cores;
         queues = Math.max(up, 1e-9);
         tighten((cores * upEff * 1000 * cont) / sMs, 'cpu');
@@ -631,7 +699,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const cpuPerReq = appMs - block + rv.gcCpuMs + crypto * (onPool ? 1 : 0);
         const coreCap = onPool ? vcpu : cores;
         // CPU it would use: what gets past the pools and slots (a dead process uses none)
-        const runs = mu === 0 || up <= 0 ? 0 : Math.min(lamIn, threaded ? (slots * up * 1000) / holdMs : Infinity, poolCap, dbCap);
+        const runs = mu === 0 || up <= 0 ? 0 : Math.min(lamIn, mu, threaded ? (slots * up * 1000) / holdMs : Infinity, poolCap, dbCap);
         st.cpu = Math.min((runs * cpuPerReq * (up > 0 ? up / upEff : 1)) / 1000, coreCap * reps);
         st.surge = ph.extraPods; // rollout pods: little CPU, full memory
         st.cpuCap = coreCap * reps;
@@ -641,6 +709,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           pool: onPool ? { svcMs: crypto, c: n(d, 'uvThreads', 4), share: 1 / Math.max(1e-9, up * workers) } : undefined,
           conn,
           slot: threaded && Number.isFinite(slots) && up > 0 ? { c: slots, holdMs, share: 1 / up } : undefined,
+          // under one vCPU, CFS gives a thread vCPU x 100 ms per 100 ms period: long work waits out every period
+          quotaMs: vcpu < 1 ? vcpu * 100 : undefined,
         });
         svcInfo.set(id, { sMs, holdMs, timeoutMs: n(d, 'timeoutMs', 10000), newShare: ph.newShare, badRate: lv.deploy?.rolledBack ? 0 : lv.deploy?.badRate ?? 0 });
         if (last) {
@@ -741,10 +811,11 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       // waiting for a database connection, or for a request thread (held through every wait), per pod
       const lanesQ = (x?: Lanes): TailParams['conn'] => {
         if (!x) return undefined;
-        const lam = Math.min(admitted, served + 1e-9) * x.share;
+        const lam = Math.min(admitted, served + 1e-9) * x.share * (1 - (x.fail ?? 0)); // overflow gives up, it doesn't queue
         const muX = (x.c * 1000) / x.holdMs;
-        const w = queueWait(lam, muX, x.c, x.holdMs, cap);
-        return { c: x.c, rho: full(lam / muX, w), waitMs: w };
+        const capX = cap / Math.max(1, x.per ?? 1); // a request waits once per query, all within its deadline
+        const w = queueWait(lam, muX, x.c, x.holdMs, capX);
+        return { c: x.c, rho: w >= capX - 1e-9 ? Math.max(1, lam / muX) : lam / muX, waitMs: w, db: x.db, fail: x.fail };
       };
       const conn = lanesQ(te?.conn);
       const slot = lanesQ(te?.slot);
@@ -752,11 +823,14 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       queuesOf.set(id, [
         { c: servers, rho: rhoQ, wait },
         ...(pool ? [{ c: pool.c, rho: pool.rho, wait: pool.waitMs }] : []),
-        ...(conn ? [{ c: conn.c, rho: conn.rho, wait: conn.waitMs }] : []),
         ...(slot ? [{ c: slot.c, rho: slot.rho, wait: slot.waitMs }] : []),
       ]);
-      workShape.set(id, { sMs, cv, poolMs: pool?.svcMs ?? 0 });
-      ownMs.set(id, baseMs + sMs + wait + stall + coldMs + (pool ? pool.svcMs + pool.waitMs : 0) + (conn?.waitMs ?? 0) + (slot?.waitMs ?? 0));
+      const q = te?.quotaMs;
+      const stretch = q ? (Math.max(0, sMs - q) * (CFS_PERIOD_MS - q)) / q : 0; // waits for the next period
+      workShape.set(id, { sMs, cv, poolMs: pool?.svcMs ?? 0, stretch });
+      ownMs.set(id, baseMs + sMs + wait + stall + coldMs + (pool ? pool.svcMs + pool.waitMs : 0) + (slot?.waitMs ?? 0) + stretch);
+      if (conn) connOf.set(id, conn);
+      else connOf.delete(id);
       if (last) {
         st.notes = notes;
         const failHere = lamIn > 0 ? (lamIn - served) / lamIn : down.has(id) ? 1 : 0;
@@ -788,6 +862,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           pool,
           conn,
           slot,
+          quotaMs: te?.quotaMs,
         };
       }
 
@@ -797,7 +872,13 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       const split = (amount: number, list: SimEdge[], leastConn = false) => {
         // least connections keeps open connections (rate x time) even across backends (weighted): a slower
         // one gets less. Shares move halfway each pass so a backend and its latency can settle together.
-        const w = list.map((e) => weight(e) / (leastConn ? Math.max(0.05, lat(e)) : 1));
+        // (with almost nothing in flight every backend has zero open: a tie, and ties go round robin)
+        const tie = leastConn ? Math.exp(-Math.max(0, S[id].inflight)) : 1;
+        const rr = list.map((e) => weight(e));
+        const rrSum = rr.reduce((a, b) => a + b, 0) || 1;
+        const inv = list.map((e) => weight(e) / Math.max(0.05, lat(e)));
+        const invSum = inv.reduce((a, b) => a + b, 0) || 1;
+        const w = list.map((_, i) => tie * (rr[i] / rrSum) + (1 - tie) * (inv[i] / invSum));
         const sum = w.reduce((a, b) => a + b, 0);
         const m = new Map<string, number>();
         const was = share.get(id);
@@ -841,16 +922,23 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const qWas = redeliver.get(id);
         const q = it < 3 || qWas === undefined ? fails : 0.5 * (qWas + fails);
         redeliver.set(id, q);
-        const amp = N <= 1 ? 1 : q >= 1 ? N : (1 - q ** N) / (1 - q);
+        const amp = N <= 1 ? 1 : q >= 1 ? N : (1 - q ** N) / (1 - q); // deliveries per message
         let lost = 0;
+        let finished = 0; // messages per second that leave the queue (done, or dead-lettered)
+        // a broker that is down delivers nothing: the stored backlog waits for it
+        const open = !down.has(id) && st.capacity > 0;
+        // consumers can be held to a rate (BullMQ limiter, Celery rate_limit, Lambda max concurrency)
+        const limit = n(d, 'pullLimit') > 0 ? n(d, 'pullLimit') : Infinity;
         // a subscription whose consumers are offline keeps its offset: its messages wait for it
         for (const e of d.fanout ? kids : consumers) {
           const key = d.fanout ? e.id : '*';
-          const part = d.fanout ? served : (served * amp) / consumers.length;
+          const part = d.fanout ? served : served / consumers.length; // new messages
           const waiting = d.fanout ? (bl[key] ?? 0) : (bl['*'] ?? 0) / consumers.length; // messages
-          const pull = down.has(e.target) ? 0 : S[e.target].capacity * 0.95; // consumers that pull work run near, not at, 100%
-          const take = Math.min(pull, part + waiting / DRAIN_SEC);
-          if (stored) lagBy[key] = (lagBy[key] ?? 0) + part - take;
+          // consumers that pull work run near, not at, 100%
+          const pull = !open || down.has(e.target) ? 0 : Math.min(S[e.target].capacity * 0.95, d.fanout ? limit : limit / consumers.length);
+          const take = Math.min(pull, (part + waiting / DRAIN_SEC) * amp); // deliveries, redeliveries included
+          finished += take / amp;
+          if (stored) lagBy[key] = (lagBy[key] ?? 0) + part - take / amp; // in messages: a message is one, however often it is tried
           else lost += part - take;
           m.set(e.id, 1);
           edgeFlow[e.id] += take;
@@ -862,7 +950,10 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         }
         share.set(id, m);
         if (last && lost > 0.5) st.notes.push(`Core NATS keeps nothing: ${fmt(lost)} msg/s reach no subscriber (offline or too slow) and are lost. JetStream stores them.`);
-        if (last && amp > 1.01) st.notes.push(`${Math.round(q * 100)}% of deliveries fail: those messages come back after the visibility timeout, so consumers see ${amp.toFixed(1)}x the traffic${q ** N * served > 0.05 ? `, and ${fmt(q ** N * served)}/s end in the dead-letter queue` : ''}.`);
+        st.dlq = d.fanout ? 0 : finished * q ** N;
+        if (last && amp > 1.01) st.notes.push(`${Math.round(q * 100)}% of deliveries fail: those messages come back after the visibility timeout, so each is tried ${amp.toFixed(1)}x on average${st.dlq > 0.05 ? `, and ${fmt(st.dlq)}/s end in the dead-letter queue` : ''}.`);
+        if (last && !open && (bl['*'] ?? Math.max(0, ...Object.values(bl))) > 0) st.notes.push('The broker is down: nothing is delivered, stored messages wait for it.');
+        if (last && Number.isFinite(limit)) st.notes.push(`Consumers take at most ${fmt(limit)} msg/s: a burst waits here instead of hitting what they call.`);
         const lags = Object.values(lagBy);
         st.lagBy = lagBy;
         st.lag = d.fanout ? Math.max(0, ...lags) : lags.reduce((a, b) => a + b, 0);
@@ -888,7 +979,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       // the work itself, once the request has its slot (queue waits come first). CPU work is far less
       // variable than an exponential: its spread is the runtime's (cv), so part of it is fixed.
       const shape = workShape.get(id);
-      const firm = shape ? Math.min(shape.sMs * Math.max(0, 1 - shape.cv) + shape.poolMs * 0.8, Math.max(0, own - base - queuedMs)) : 0; // thread-pool work: cv 0.2
+      const firm = shape ? Math.min(shape.sMs * Math.max(0, 1 - shape.cv) + shape.poolMs * 0.8 + shape.stretch, Math.max(0, own - base - queuedMs)) : 0; // thread-pool work: cv 0.2
       const work = step(base + firm, Math.max(0, own - base - queuedMs - firm), ownOk);
       let me: Mix = instant;
       for (const q of qs) me = then(me, queued(q.c, q.rho, q.wait));
@@ -951,8 +1042,13 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           }
           return { sum, made: made + (count - whole) * s0 };
         };
+        const cq = connOf.get(id);
+        let connPaid = 0; // time spent waiting for connections, per request
         for (const { e, k, ids } of callsTo.get(id)!) {
-          const a = edgeMix(e);
+          const fail = cq?.fail ?? 0;
+          const wait = cq && cq.db === e.target && cq.waitMs > 1e-3 ? queued(cq.c, cq.rho, cq.waitMs) : instant;
+          const getConn = cq && cq.db === e.target && fail > 0 ? blend([{ m: wait, w: 1 - fail }, { m: step(T, 0, 0), w: fail }]) : wait;
+          const a = getConn === instant ? edgeMix(e) : then(getConn, edgeMix(e));
           const one = retry(a, retries); // a retry starts after the failed attempt came back
           if (k <= 0) continue;
           const each = (p: Mix) => attempts(p, a, retries, T);
@@ -983,6 +1079,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
               deps = both(deps, fanout(one, k));
             }
           }
+          if (getConn !== instant) connPaid += made * mean(getConn);
           // per served request (requests turned away here made no calls)
           const perServed = here > 0 ? made / here : 0;
           for (const eid of ids) {
@@ -1001,7 +1098,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         }
         // what a request holds a slot for: its calls, but never past the timeout (the caller gave up). A dead
         // service keeps the figure from when it was alive: its own death calming things down doesn't heal it.
-        if (st.limit !== 'memory' && st.limit !== 'heap') depMeanOf.set(id, mean(deadline(deps, svc!.timeoutMs)));
+        // (waits for a pooled connection are left out: the pool solve already moves slot time with the database
+        // wait, and counting the queue in front of the pool twice makes slots and pool chase each other)
+        if (st.limit !== 'memory' && st.limit !== 'heap') depMeanOf.set(id, Math.max(0, mean(deadline(deps, svc!.timeoutMs)) - connPaid));
         const all = then(me, deps);
         m = deadline(all, svc!.timeoutMs);
         const late = okShare(all) - okShare(m);
@@ -1019,6 +1118,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const miss = !kids.length ? instant : onward.length ? blend(onward) : step(0, 0, 0);
         m = then(me, blend([{ m: instant, w: 1 - pass }, { m: miss, w: pass }]));
       }
+      // nothing there to run it (down, crashed, every pod restarting): refused at once, no queue to wait in
+      if (down.has(id) || st.limit === 'down' || st.limit === 'memory' || st.limit === 'heap') m = step(1, 0, 0);
       const prev = mixOf.get(id);
       const damped = it < 3 || !prev ? m : blend([{ m: prev, w: 0.5 }, { m, w: 0.5 }]);
       mixOf.set(id, damped);
@@ -1096,24 +1197,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
 /** Move the clock forward dt seconds: autoscaling, rollouts, queue backlog. Returns new live state. */
 export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live {
   const next: Live = structuredClone(live);
-  const byId = new Map(g.nodes.map((x) => [x.id, x]));
-  const nodeOf = (id: string) => {
-    for (let p = byId.get(id)?.parentId; p; p = byId.get(p)?.parentId) if (byId.get(p)?.data.kind === 'k8s-node') return p;
-  };
-  // memory requested on a k8s node by everything placed there, leaving out one service's rollout pods
-  const requested = (node: string, except: string) =>
-    g.nodes.reduce((a, y) => {
-      if (nodeOf(y.id) !== node) return a;
-      const role = KIND[y.data.kind]?.role;
-      if (role === 'service') {
-        const rt = RUNTIMES[y.data.runtime as string] ?? RUNTIMES.go;
-        const reps = live[y.id]?.replicas ?? n(y.data, 'replicas', 1);
-        const extra = y.id === except ? 0 : deployPhase(live[y.id]?.deploy, reps, rt.startupSec).extraPods;
-        return a + n(y.data, 'ramGB', 1) * 1024 * (reps + extra);
-      }
-      if (role === 'database') return a + n(y.data, 'ramGB') * 1024 * (1 + n(y.data, 'readReplicas')) * n(y.data, 'shards', 1);
-      return role === 'group' ? a : a + 256;
-    }, 0);
+  // the scheduler: rollout pods and new HPA pods start only where their requests fit (see placement)
+  const fitsWith = (id: string, lv: Live[string]) => placement(g, { ...next, [id]: lv }).get(id);
   for (const x of g.nodes) {
     const d = x.data;
     const kind = KIND[d.kind];
@@ -1132,12 +1217,16 @@ export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live 
     if (lv.deploy) {
       // the scheduler places a pod only where its memory request fits (request = limit when only a limit is
       // set): extra rollout pods that don't fit stay Pending, and the rollout waits for them
+      // (a rolling update with nothing allowed unavailable, the default for one replica, can't start
+      // either: it needs room for the surge pod first)
       const dep = lv.deploy;
-      const node = nodeOf(x.id);
-      if (node && !dep.rolledBack && (dep.strategy === 'blue-green' || dep.strategy === 'canary')) {
-        const want = (t: number) => deployPhase({ ...dep, t, stuck: false }, reps, rt.startupSec).extraPods;
-        const extra = Math.max(want(dep.t), want(dep.t + dt));
-        dep.stuck = requested(node, x.id) + extra * n(d, 'ramGB', 1) * 1024 > n(byId.get(node)!.data, 'ramGB', 1) * 1024;
+      const gated = dep.strategy === 'blue-green' || dep.strategy === 'canary' || (dep.strategy === 'rolling' && rollingPlan(reps).unavail === 0);
+      if (!dep.rolledBack && gated) {
+        const at = (t: number) => ({ ...dep, t, stuck: false });
+        const want = (t: number) => deployPhase(at(t), reps, rt.startupSec).extraPods;
+        const t1 = want(dep.t + dt) >= want(dep.t) ? dep.t + dt : dep.t;
+        const got = fitsWith(x.id, { ...lv, deploy: at(t1) });
+        dep.stuck = !!got && got.extra < want(t1);
       } else delete dep.stuck;
       if (!dep.stuck) dep.t += dt;
       if (dep.strategy === 'canary' && dep.badRate > 0 && !dep.rolledBack && dep.t >= rt.startupSec + 15) {
@@ -1181,7 +1270,14 @@ export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live 
     // scale down only after load stays low for a while (real default: 300 s; shortened here)
     lv.replicas = reps;
     lv.pending = (lv.pending ?? []).map((t) => t - dt);
-    const nowReady = lv.pending.filter((t) => t <= 0).length;
+    // a started pod joins only if the scheduler found it a place; the rest stay Pending
+    let nowReady = lv.pending.filter((t) => t <= 0).length;
+    const fit = nowReady > 0 ? fitsWith(x.id, { ...lv, replicas: lv.replicas + nowReady }) : undefined;
+    if (fit) nowReady = Math.max(0, Math.min(nowReady, fit.reps - lv.replicas));
+    for (let i = 0, k = lv.pending.filter((t) => t <= 0).length - nowReady; i < lv.pending.length && k > 0; i++) if (lv.pending[i] <= 0) {
+      lv.pending[i] = 1e-9; // still Pending: try again next tick
+      k--;
+    }
     lv.replicas += nowReady;
     if (rt.warmSec > 0) for (let i = 0; i < nowReady; i++) (lv.cold ??= []).push(0);
     lv.pending = lv.pending.filter((t) => t > 0);
@@ -1243,6 +1339,9 @@ function healthyFor(g: Graph, live: Live) {
   const maxLatency = Math.max(1000, idle.latency * 2);
   return (r: SimResult) => r.total.errorRate <= maxErr && r.total.latency < maxLatency;
 }
+// work handed to a queue: a backlog that grows forever, or jobs that end in the dead-letter queue, is not a
+// load the system can keep up with, even while every request gets its 202
+const keepsUp = (r: SimResult) => Object.values(r.nodes).every((s) => (s.lag ?? 0) <= Math.max(0.5, 0.01 * s.in) && (s.dlq ?? 0) <= Math.max(0.05, 0.01 * s.in));
 const atBreak = (g: Graph, live: Live, sat: number) => simulate(g, { scale: sat * 1.05 + 1e-9, live });
 
 export function findMax(g: Graph, live: Live = {}) {
@@ -1253,7 +1352,11 @@ export function findMax(g: Graph, live: Live = {}) {
   const relaxed = (r: SimResult) => healthy(r) && Object.values(r.nodes).every((s) => s.in <= 0 || !Number.isFinite(s.capacity) || s.util <= 0.7);
   const sat = search(g, scaled, base, healthy);
   const plan = search(g, scaled, base, relaxed);
+  // with queues: also how far the background work keeps up (requests can be fine long after it doesn't)
+  const queues = g.nodes.some((x) => KIND[x.data.kind]?.role === 'queue');
+  const steady = queues ? search(g, scaled, base, (r) => healthy(r) && keepsUp(r)) : sat;
   return {
+    backgroundRps: steady < sat ? base * steady : undefined,
     base,
     saturationRps: base * sat,
     plannedRps: base * plan,

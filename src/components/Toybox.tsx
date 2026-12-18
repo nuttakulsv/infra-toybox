@@ -525,6 +525,11 @@ function App() {
                 <p>
                   before errors rise more than 1% or latency passes 1 s (or doubles, if your system is slow even when idle). Plan for about <b>{fmt(maxInfo.plannedRps)} rps</b>, where every part stays under 70% busy (room for spikes and a lost pod).
                 </p>
+                {maxInfo.backgroundRps !== undefined && (
+                  <p>
+                    Background work keeps up only to <b>{fmt(maxInfo.backgroundRps)} rps</b>: past that a queue grows without end (or jobs go to the dead-letter queue) even though requests still succeed.
+                  </p>
+                )}
                 <p>
                   At that load about <b>{fmt(maxInfo.concurrent, 1)}</b> requests are in flight at once, roughly <b>{fmt(maxInfo.plannedRps * THINK_SEC)}</b> active users if each clicks every {THINK_SEC} s.
                 </p>

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { newNodeData, RUNTIMES, type Value } from './catalog.ts';
-import { advance, deployPhase, simulate, type Graph, type Live } from './engine.ts';
+import { advance, deployPhase, findMax, simulate, type Graph, type Live } from './engine.ts';
 import { analyzeCode } from './analyzer.ts';
 import { TEMPLATES } from './templates.ts';
 import { traceTail } from './tracer.ts';
@@ -430,10 +430,14 @@ test('an ingress routes by path: a dead route fails, its traffic does not move t
   assert.ok(r.total.errorRate > 0.15, `orders and payments are gone: ${r.total.errorRate}`);
 });
 
-test('least connections sends less to a slow backend', () => {
-  const g = graph([['u', 'users', { rps: 1000 }], ['lb', 'nginx', { algorithm: 'least-conn' }], ['a', 'go'], ['b', 'go', { waitMs: 200 }]], [['u', 'lb'], ['lb', 'a'], ['lb', 'b']]);
-  const r = simulate(g);
-  assert.ok(r.edges.e2.rps < 50 && Math.abs(r.nodes.a.inflight - r.nodes.b.inflight) < 0.5);
+test('least connections sends less to a slow backend, and splits evenly when nothing is in flight', () => {
+  // an event simulation of nginx least_conn (ties round robin) gives the slow one 1.9% at 1000 rps, 48% at 1 rps
+  const share = (rps: number) => {
+    const g = graph([['u', 'users', { rps }], ['lb', 'nginx', { algorithm: 'least-conn' }], ['a', 'go'], ['b', 'go', { waitMs: 200 }]], [['u', 'lb'], ['lb', 'a'], ['lb', 'b']]);
+    return simulate(g).edges.e2.rps / rps;
+  };
+  assert.ok(share(1000) > 0.005 && share(1000) < 0.04, `${share(1000)}`);
+  assert.ok(share(1) > 0.4);
 });
 
 test('writes need the primary: replicas do not add write connections', () => {
@@ -518,4 +522,81 @@ test('cache-aside rewiring stays bounded for a huge shared design', () => {
   const t0 = performance.now();
   simulate(g);
   assert.ok(performance.now() - t0 < 5000);
+});
+
+// ---- round 8 ----
+
+test('cache hits never wait for a database connection', () => {
+  const g = graph([['u', 'users', { rps: 500 }], ['app', 'go', { replicas: 1, dbPool: 1 }], ['c', 'redis', { hitRate: 0.9 }], ['db', 'postgres', { latencyMs: 100, readRatio: 1 }]], [['u', 'app'], ['app', 'c'], ['c', 'db']]);
+  const r = simulate(g);
+  // one connection, 100 ms a query: 10 of the 50 misses a second get through, all 450 hits do
+  assert.ok(Math.abs(1 - r.total.errorRate - 0.92) < 0.02, `${1 - r.total.errorRate}`);
+  assert.ok(Math.abs(traceTail(g, r)!.okRate - 0.92) < 0.03);
+  assert.ok(r.nodes.db.in < 12);
+});
+
+test('redelivery never makes messages up: what leaves plus what piles up is what came in', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['api', 'go'], ['q', 'sqs'], ['w', 'go', { replicas: 1, vCPU: 1, cpuMs: 10 }], ['pay', 'payment', { errorRate: 1, rateLimit: 0 }]], [['u', 'api'], ['api', 'q'], ['q', 'w'], ['w', 'pay']]);
+  const r = simulate(g);
+  assert.ok(Math.abs((r.nodes.q.dlq ?? 0) + (r.nodes.q.lag ?? 0) - 100) < 1);
+  assert.ok(Math.abs((r.nodes.q.dlq ?? 0) * 5 - r.nodes.w.in) < 1, 'five tries for every dead letter');
+});
+
+test('a broker that is down delivers nothing from its backlog', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['api', 'go'], ['q', 'sqs'], ['w', 'go', { down: true }]], [['u', 'api'], ['api', 'q'], ['q', 'w']]);
+  let live: Live = {};
+  for (let i = 0; i < 10; i++) live = advance(g, live, simulate(g, { live }), 1);
+  g.nodes.find((x) => x.id === 'w')!.data.down = false;
+  g.nodes.find((x) => x.id === 'q')!.data.down = true;
+  for (let i = 0; i < 5; i++) live = advance(g, live, simulate(g, { live }), 1);
+  assert.equal(Math.round(live.q?.backlog ?? 0), 1000);
+});
+
+test('the scheduler: pods that do not fit stay Pending, for replicas, rollouts and HPA', () => {
+  const node = (vCPU: number, ramGB: number): [string, string, Record<string, Value>?, string?][] => [['cl', 'k8s-cluster'], ['nd', 'k8s-node', { vCPU, ramGB }, 'cl'], ['u', 'users', { rps: 3000 }]];
+  const four = graph([...node(2, 8), ['app', 'go', { replicas: 4, vCPU: 1, ramGB: 1 }, 'nd']], [['u', 'app']]);
+  assert.equal(simulate(four).nodes.app.replicas, 2);
+  const one = graph([...node(1, 1), ['app', 'go', { replicas: 1, vCPU: 1, ramGB: 1, autoscale: true, maxReplicas: 5 }, 'nd']], [['u', 'app']]);
+  let live: Live = { app: { deploy: { strategy: 'rolling', t: 0, badRate: 0 } } };
+  for (let i = 0; i < 10; i++) live = advance(one, live, simulate(one, { live }), 1);
+  assert.ok(live.app?.deploy?.stuck, 'one replica: the surge pod has nowhere to go');
+  live = {};
+  for (let i = 0; i < 60; i++) live = advance(one, live, simulate(one, { live }), 1);
+  assert.equal(live.app?.replicas, 1);
+});
+
+test('under one vCPU, long CPU work waits out every CFS period', () => {
+  const g = graph([['u', 'users', { rps: 0.1 }], ['app', 'go', { replicas: 1, vCPU: 0.25, cryptoMs: 260, timeoutMs: 2000 }]], [['u', 'app']]);
+  const lat = simulate(g).nodes.app.latency;
+  assert.ok(lat > 900 && lat < 1200, `260 ms of CPU at 25 ms per 100 ms period: ${lat}`);
+});
+
+test('a blocked event loop burns no CPU, so HPA has nothing to scale on', () => {
+  const g = graph([['u', 'users', { rps: 300 }], ['app', 'fastapi', { replicas: 1, vCPU: 1, workers: 1, blockMs: 100, autoscale: true, minReplicas: 1, maxReplicas: 10, targetCpu: 70 }]], [['u', 'app']]);
+  let live: Live = {};
+  for (let i = 0; i < 20; i++) live = advance(g, live, simulate(g, { live }), 1);
+  assert.ok((simulate(g, { live }).nodes.app.cpu ?? 1) < 0.1);
+  assert.equal(live.app?.replicas ?? 1, 1);
+});
+
+test('the primary holds its share of reads too', () => {
+  const g = graph([['u', 'users', { rps: 180 }], ['app', 'go', { replicas: 1, dbPool: 20, parallel: true }], ['db', 'postgres', { maxConnections: 10, readReplicas: 1, readRatio: 0.5, latencyMs: 100 }]], [['u', 'app'], ['app', 'db']]);
+  assert.ok(simulate(g).nodes.db.capacity < 140, '75% of queries land on the primary: 10 connections carry 133/s');
+});
+
+test('an ingress route with nothing ready answers 503 at once', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['in', 'ingress'], ['a', 'go'], ['b', 'go']], [['u', 'in'], ['in', 'a'], ['in', 'b']]);
+  const r = simulate(g, { live: { a: { deploy: { strategy: 'recreate', t: 1, badRate: 0 } } } });
+  assert.ok(Math.abs(r.total.errorRate - 0.5) < 0.01 && r.total.latency < 5);
+});
+
+test('the analyzer knows which sleep blocks', () => {
+  assert.equal(analyzeCode('from asyncio import sleep\n\nasync def handler():\n    await sleep(1)\n').blockMs, 0);
+  assert.equal(analyzeCode('import time\n\ndef helper():\n    time.sleep(0.2)\n\nasync def route():\n    return 1\n').blockMs, 0);
+  assert.equal(analyzeCode('from time import sleep\n\nasync def route():\n    sleep(0.3)\n').blockMs, 300);
+});
+
+test('queues: the capacity finder tells request capacity and background capacity apart', () => {
+  const m = findMax(TEMPLATES.find((t) => t.id === 'event-driven')!.build() as Graph)!;
+  assert.ok(m.backgroundRps !== undefined && m.backgroundRps < m.saturationRps / 10);
 });

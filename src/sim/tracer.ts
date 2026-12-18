@@ -14,7 +14,7 @@
 
 import { KIND } from './catalog.ts';
 import { erlangC } from './mix.ts';
-import { cacheAside, type Graph, type SimEdge, type SimResult, type TailParams } from './engine.ts';
+import type { Graph, SimEdge, SimResult, TailParams } from './engine.ts';
 
 export type SpanPart = 'net' | 'queue' | 'work' | 'gc' | 'throttle';
 export type Span = {
@@ -63,8 +63,7 @@ const BUDGET = 500_000; // node visits per traceTail call; past it, stop samplin
 const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : NaN);
 
 /** budgetMs: stop sampling after this much wall time (keeping at least 100 requests), so a UI tick stays responsive */
-export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: number; budgetMs?: number } = {}): Tail | null {
-  const g = cacheAside(g0); // the same wiring the flow model solved
+export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: number; budgetMs?: number } = {}): Tail | null {
   let N = opts.n ?? 4000;
   const seed = opts.seed ?? 42;
   const byId = new Map(g.nodes.map((x) => [x.id, x]));
@@ -99,6 +98,20 @@ export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: 
       for (let k = 0; k < list.length; k++) if ((x -= w[k]) <= 0) return list[k];
       return list[list.length - 1];
     };
+    // one draw from an M/M/c wait: nothing for most at low load, at least half the cap when saturated
+    const waitIn = (q: { c: number; rho: number; waitMs: number }) => {
+      if (q.waitMs <= 0) return 0;
+      if (q.rho >= 1) return q.waitMs * 0.5 - Math.log(1 - r()) * q.waitMs * 0.5;
+      const pw = erlangC(q.c, q.rho);
+      return pw > 0 && r() < pw ? -Math.log(1 - r()) * (q.waitMs / pw) : 0;
+    };
+    // each query first takes a connection from the caller's pool; when the pool is full, some never get one
+    // and wait until the caller gives up. Returns when the query can start.
+    const connAt = (from: TailParams | undefined, target: string, now: number, until: number) => {
+      const c = from?.conn;
+      if (!c || c.db !== target) return now;
+      return c.fail && r() < c.fail ? Math.max(now, until) : now + waitIn(c);
+    };
     const count = (e: SimEdge) => {
       const c = Math.max(0, e.data?.calls ?? 1);
       return Math.floor(c) + (r() < c - Math.floor(c) ? 1 : 0);
@@ -115,6 +128,7 @@ export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: 
       }
       let work = lognormal(tp.svcMs, tp.cv);
       if (tp.cold && r() < tp.cold.share) work /= tp.cold.factor; // landed on a pod still warming up (JIT)
+      if (tp.quotaMs) work += (Math.max(0, work - tp.quotaMs) * (100 - tp.quotaMs)) / tp.quotaMs; // under one vCPU: wait out each CFS period
       if (tp.pool) {
         // Node/Bun thread pool (bcrypt, zlib): its own M/M/c queue
         const pw = erlangC(tp.pool.c, tp.pool.rho);
@@ -122,13 +136,8 @@ export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: 
         else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.pool.waitMs / pw);
         work += lognormal(tp.pool.svcMs, 0.2);
       }
-      // waiting for a database connection, or for a request thread: M/M/c queues of their own
-      for (const q of [tp.conn, tp.slot]) {
-        if (!q) continue;
-        const pw = erlangC(q.c, q.rho);
-        if (q.rho >= 1) parts.queue = (parts.queue ?? 0) + q.waitMs * 0.5 - Math.log(1 - r()) * q.waitMs * 0.5;
-        else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (q.waitMs / pw);
-      }
+      // waiting for a request thread: an M/M/c queue of its own (connections are waited for per query)
+      if (tp.slot) parts.queue = (parts.queue ?? 0) + waitIn(tp.slot);
       if (work > 0) parts.work = work;
       const busy = (parts.queue ?? 0) + work;
       const resumes = tp.resumes ?? 1; // a pause also catches replies that arrive while it runs
@@ -143,7 +152,8 @@ export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: 
     // deadline: once a caller has timed out, nothing below it matters for this request. The work cap
     // keeps pathological designs (deep chains, retries at every level) from freezing the page.
     let work = 0;
-    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string): { end: number; ok: boolean } => {
+    // `caller`: the service that looked in this cache, and fetches a miss itself (cache-aside)
+    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string, caller?: TailParams): { end: number; ok: boolean } => {
       if (++work > MAX_HOPS || t0 >= deadline) return { end: t0, ok: false };
       const node = byId.get(id)!;
       const st = res.nodes[id];
@@ -185,7 +195,7 @@ export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: 
         const e = pick(kids);
         if (!e) return kind === 'source' ? done(t, true) : done(t, false, 'no healthy target');
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2;
-        const res2 = visit(e.target, t + half, depth + 1, next, deadline);
+        const res2 = visit(e.target, (kind === 'cache' ? connAt(caller, e.target, t, deadline) : t) + half, depth + 1, next, deadline);
         return done(res2.end + half, res2.ok);
       }
       // services (and anything else that calls on): every outgoing edge, N calls each
@@ -196,7 +206,8 @@ export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: 
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2; // cross-AZ / cross-region: half out, half back
         let tt = at;
         for (let a = 0; a <= retries && tt < until && work <= MAX_HOPS; a++) {
-          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined);
+          tt = connAt(tp, e.target, tt, until);
+          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined, tp);
           tt = res2.end + half;
           if (res2.ok) return { end: tt, ok: true };
         }

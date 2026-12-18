@@ -169,7 +169,7 @@ export const TEMPLATES: Template[] = [
     id: 'event-driven',
     emoji: '📜',
     title: 'Event-driven system',
-    lesson: 'Queues absorb spikes so a slow consumer can build up backlog while user requests still succeed.',
+    lesson: 'Queues absorb spikes, so user requests still succeed while a consumer falls behind. But a consumer slower than the average rate (the search indexer here) builds a backlog that never drains.',
     build: () => ({
       nodes: [
         toy('users', 'users', 0, 240, { rps: 300 }),
@@ -228,14 +228,14 @@ export const TEMPLATES: Template[] = [
     id: 'ai-app',
     emoji: '🧠',
     title: 'AI app',
-    lesson: 'The LLM rate limit sets your real capacity: answer repeats from the cache and queue only the misses, so the worker calls the LLM at a pace it accepts.',
+    lesson: 'The LLM rate limit sets your real capacity: answer repeats from the cache, queue only the misses, and hold the worker under the quota. Push the traffic up and the backlog grows instead of a storm of 429s.',
     build: () => ({
       nodes: [
         toy('users', 'users', 0, 230, { rps: 80 }),
         toy('ai-api', 'fastapi', 300, 230),
         toy('answer-cache', 'redis', 650, 50, { hitRate: 0.45 }),
         toy('app-db', 'postgres', 650, 230),
-        toy('ai-jobs', 'sqs', 650, 410),
+        toy('ai-jobs', 'sqs', 650, 410, { pullLimit: 45 }), // a queue only buffers: the worker is held under the LLM quota
         toy('ai-worker', 'worker', 980, 410, { runtime: 'go' }),
         toy('llm-api', 'llm', 1320, 50, { rateLimit: 50 }),
       ],

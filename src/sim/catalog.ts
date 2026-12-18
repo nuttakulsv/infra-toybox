@@ -128,6 +128,7 @@ export const FIELDS: Record<string, Field> = {
   perInstance: { label: 'Throughput per broker', type: 'number', min: 1, step: 1000, unit: 'msg/s' },
   fanout: { label: 'Fan-out (pub/sub)', type: 'toggle', help: 'on: every consumer gets every message. off: consumers share the work' },
   maxReceives: { label: 'Deliveries before DLQ', type: 'number', min: 1, max: 1000, step: 1, help: 'a message is deleted only when its consumer succeeds; a failed one comes back after the visibility timeout, this many times, then goes to the dead-letter queue (SQS maxReceiveCount, RabbitMQ delivery-limit)' },
+  pullLimit: { label: 'Consumer rate limit', type: 'number', min: 0, step: 5, unit: 'msg/s', help: '0 = off. Consumers take at most this many per second in all (BullMQ limiter, Celery rate_limit, Lambda max concurrency), to keep a rate-limited API behind them happy: the rest waits in the backlog' },
   jetstream: { label: 'JetStream (stored)', type: 'toggle', help: 'off = core NATS: at most once, so a subscriber that is offline or too slow misses those messages for good. on = a stored stream that consumers replay from' },
   errorRate: { label: 'Error rate', type: 'number', min: 0, max: 1, step: 0.01 },
   // runtime internals
@@ -221,7 +222,7 @@ const dbFields = ['vCPU', 'ramGB', 'queryMs', 'latencyMs', 'maxConnections', 're
 const db = (queryMs: number, latencyMs: number, maxConnections: number, extra: Record<string, Value> = {}) => ({
   vCPU: 2, ramGB: 8, queryMs, latencyMs, maxConnections, readReplicas: 0, shards: 1, readRatio: 0.8, workingSetGB: 4, ...extra,
 });
-const queueFields = ['instances', 'perInstance', 'latencyMs', 'fanout'];
+const queueFields = ['instances', 'perInstance', 'latencyMs', 'fanout', 'pullLimit'];
 const extFields = ['latencyMs', 'rateLimit', 'errorRate'];
 const hostFields = ['vCPU', 'ramGB'];
 
@@ -271,10 +272,10 @@ export const KINDS: Kind[] = [
   { id: 's3', label: 'Object storage', emoji: '🪣', role: 'external', category: 'Data', blurb: 'S3-style blobs: huge throughput, tens of ms per request.', fields: extFields, defaults: { latencyMs: 30, rateLimit: 5500, errorRate: 0 } },
 
   // messaging
-  { id: 'kafka', label: 'Kafka topic', emoji: '📜', role: 'queue', category: 'Messaging', blurb: 'Durable log. Each consumer group reads everything.', fields: queueFields, defaults: { instances: 3, perInstance: 80000, latencyMs: 5, fanout: true } },
-  { id: 'rabbitmq', label: 'RabbitMQ queue', emoji: '🐰', role: 'queue', category: 'Messaging', blurb: 'Work queue: consumers share messages.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 12000, latencyMs: 4, fanout: false, maxReceives: 20 } },
-  { id: 'sqs', label: 'SQS queue', emoji: '📮', role: 'queue', category: 'Messaging', blurb: 'Managed queue, scales by itself.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 1e7, latencyMs: 15, fanout: false, maxReceives: 5 } },
-  { id: 'nats', label: 'NATS', emoji: '📡', role: 'queue', category: 'Messaging', blurb: 'Lightweight pub/sub. Core NATS keeps nothing: turn on JetStream to store.', fields: [...queueFields, 'jetstream'], defaults: { instances: 3, perInstance: 200000, latencyMs: 1, fanout: true, jetstream: false } },
+  { id: 'kafka', label: 'Kafka topic', emoji: '📜', role: 'queue', category: 'Messaging', blurb: 'Durable log. Each consumer group reads everything.', fields: queueFields, defaults: { instances: 3, perInstance: 80000, latencyMs: 5, fanout: true, pullLimit: 0 } },
+  { id: 'rabbitmq', label: 'RabbitMQ queue', emoji: '🐰', role: 'queue', category: 'Messaging', blurb: 'Work queue: consumers share messages.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 12000, latencyMs: 4, fanout: false, maxReceives: 20, pullLimit: 0 } },
+  { id: 'sqs', label: 'SQS queue', emoji: '📮', role: 'queue', category: 'Messaging', blurb: 'Managed queue, scales by itself.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 1e7, latencyMs: 15, fanout: false, maxReceives: 5, pullLimit: 0 } },
+  { id: 'nats', label: 'NATS', emoji: '📡', role: 'queue', category: 'Messaging', blurb: 'Lightweight pub/sub. Core NATS keeps nothing: turn on JetStream to store.', fields: [...queueFields, 'jetstream'], defaults: { instances: 3, perInstance: 200000, latencyMs: 1, fanout: true, jetstream: false, pullLimit: 0 } },
 
   // external
   { id: 'payment', label: 'Payment API', emoji: '💳', role: 'external', category: 'Third party', blurb: 'Card payments: slow and rate limited.', fields: extFields, defaults: { latencyMs: 400, rateLimit: 100, errorRate: 0.005 } },
