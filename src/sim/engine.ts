@@ -9,7 +9,7 @@
 // M/M/c approximation. It is a teaching model, not a benchmark: good for "which part breaks
 // first and roughly when", not for exact numbers.
 
-import { KIND, RUNTIMES, fmt, fmtMs, type NodeData, type Role } from './catalog.ts';
+import { FIELDS, KIND, RUNTIMES, fmt, fmtMs, type NodeData, type Role, type Value } from './catalog.ts';
 
 export type SimNode = { id: string; data: NodeData; parentId?: string };
 export type SimEdge = { id: string; source: string; target: string; data?: { calls?: number; weight?: number } };
@@ -542,33 +542,111 @@ export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live 
 }
 
 /** Most traffic the design takes with <1% errors and <1 s latency (saturation), and with every node under 70% (planning). */
-export function findMax(g: Graph, live: Live = {}) {
-  const base = g.nodes.reduce((s, x) => s + (KIND[x.data.kind]?.role === 'source' && !x.data.down ? n(x.data, 'rps') : 0), 0);
-  if (base <= 0) return null;
-  // assume autoscalers have finished scaling out
+const sources = (g: Graph) => g.nodes.reduce((s, x) => s + (KIND[x.data.kind]?.role === 'source' && !x.data.down ? n(x.data, 'rps') : 0), 0);
+// assume autoscalers have finished scaling out
+function scaledOut(g: Graph, live: Live): Live {
   const scaled: Live = structuredClone(live);
   for (const x of g.nodes) if (x.data.autoscale) (scaled[x.id] ??= {}).replicas = n(x.data, 'maxReplicas', 10);
-  const search = (ok: (r: SimResult) => boolean) => {
-    let lo = 0;
-    let hi = 1;
-    while (ok(simulate(g, { scale: hi, live: scaled })) && hi < 1e7 / base) hi *= 2;
-    for (let i = 0; i < 24; i++) {
-      const mid = (lo + hi) / 2;
-      if (ok(simulate(g, { scale: mid, live: scaled }))) lo = mid;
-      else hi = mid;
-    }
-    return lo;
-  };
-  const healthy = (r: SimResult) => r.total.errorRate <= 0.01 && r.total.latency < 1000;
+  return scaled;
+}
+/** Largest traffic multiplier that still passes `ok`. */
+function search(g: Graph, live: Live, base: number, ok: (r: SimResult) => boolean) {
+  let lo = 0;
+  let hi = 1;
+  while (ok(simulate(g, { scale: hi, live })) && hi < 1e7 / base) hi *= 2;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    if (ok(simulate(g, { scale: mid, live }))) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+// "Healthy" is judged against the system at near-zero load: errors may rise 1 point over the normal
+// rate (a payment API that fails 0.5% of the time is not overload), latency may reach 1 s or twice
+// normal (an LLM call takes seconds even when idle). A system that is broken when idle never passes.
+function healthyFor(g: Graph, live: Live) {
+  const idle = simulate(g, { scale: 1e-3, live }).total;
+  const maxErr = Math.min(idle.errorRate, 0.05) + 0.01;
+  const maxLatency = Math.max(1000, idle.latency * 2);
+  return (r: SimResult) => r.total.errorRate <= maxErr && r.total.latency < maxLatency;
+}
+const atBreak = (g: Graph, live: Live, sat: number) => simulate(g, { scale: sat * 1.05 + 1e-9, live });
+
+export function findMax(g: Graph, live: Live = {}) {
+  const base = sources(g);
+  if (base <= 0) return null;
+  const scaled = scaledOut(g, live);
+  const healthy = healthyFor(g, scaled);
   const relaxed = (r: SimResult) => healthy(r) && Object.values(r.nodes).every((s) => s.in <= 0 || !Number.isFinite(s.capacity) || s.util <= 0.7);
-  const sat = search(healthy);
-  const plan = search(relaxed);
-  const atSat = simulate(g, { scale: sat * 1.05 + 1e-9, live: scaled });
+  const sat = search(g, scaled, base, healthy);
+  const plan = search(g, scaled, base, relaxed);
   return {
     base,
     saturationRps: base * sat,
     plannedRps: base * plan,
     concurrent: simulate(g, { scale: plan, live: scaled }).total.inflight, // at planning load; near saturation queues explode
-    breaksAt: atSat.total.bottleneck,
+    breaksAt: atBreak(g, scaled, sat).total.bottleneck,
   };
+}
+
+export type Upgrade = { id: string; name: string; change: string; patch: Record<string, Value>; saturationRps: number; next?: Totals['bottleneck'] };
+
+/**
+ * "What if I upgrade it?": double one spec of a part that is (nearly) maxed out when the system
+ * breaks, or of the host it runs on, re-run the saturation search, keep upgrades that move the number.
+ * Looks past the first bottleneck on purpose: a dry DB pool is often a busy database behind it.
+ */
+export function upgradeIdeas(g: Graph, live: Live = {}, max = findMax(g, live)): Upgrade[] {
+  if (!max?.breaksAt || max.saturationRps <= 0) return [];
+  const byId = new Map(g.nodes.map((x) => [x.id, x]));
+  const hostOf = (x: SimNode) => {
+    for (let p = x.parentId, i = 0; p && i < 50; p = byId.get(p)?.parentId, i++) {
+      const box = byId.get(p);
+      if (box && KIND[box.data.kind]?.fields.includes('vCPU')) return box;
+    }
+  };
+  // busy parts at the max itself: one step past it a dry pool starves the database behind it to ~0%
+  const stats = simulate(g, { scale: max.saturationRps / max.base, live: scaledOut(g, live) }).nodes;
+  const hot = Object.entries(stats)
+    .filter(([, st]) => st.util >= 0.85 && Number.isFinite(st.capacity))
+    .sort((a, b) => b[1].util - a[1].util)
+    .slice(0, 3)
+    .flatMap(([id]) => [byId.get(id), byId.get(id) && hostOf(byId.get(id)!)]);
+  const options: { node: SimNode; patch: Record<string, Value> }[] = [];
+  for (const node of new Set(hot.filter((x) => x !== undefined))) {
+    const d = node.data;
+    const has = (k: string) => KIND[d.kind]?.fields.includes(k) && (FIELDS[k].show?.(d) ?? true);
+    const up = (k: string, to: number) => {
+      const v = Math.min(FIELDS[k].max ?? Infinity, to);
+      return has(k) && v > n(d, k) ? { [k]: v } : undefined;
+    };
+    const twice = (k: string) => (n(d, k) > 0 ? up(k, n(d, k) * 2) : undefined); // 0 means "off" for limits
+    const tries = [
+      d.autoscale ? twice('maxReplicas') : twice('replicas'),
+      twice('vCPU'),
+      twice('ramGB'),
+      twice('workers'),
+      has('workers') && twice('vCPU') && twice('workers') ? { ...twice('vCPU'), ...twice('workers') } : undefined,
+      twice('threads'),
+      twice('dbPool'),
+      twice('instances'),
+      twice('maxConnections'),
+      up('readReplicas', n(d, 'readReplicas') + 1),
+      twice('shards'),
+      twice('limit'),
+      twice('rateLimit'),
+    ];
+    for (const patch of tries) if (patch) options.push({ node, patch });
+  }
+  const ideas: Upgrade[] = [];
+  for (const { node, patch } of options) {
+    const g2: Graph = { ...g, nodes: g.nodes.map((x) => (x === node ? { ...x, data: { ...x.data, ...patch } } : x)) };
+    const scaled = scaledOut(g2, live);
+    const sat = search(g2, scaled, max.base, healthyFor(g2, scaled));
+    if (max.base * sat <= max.saturationRps * 1.05) continue; // didn't help: the limit is somewhere else
+    const num = (v: number) => fmt(v, 3);
+    const change = Object.entries(patch).map(([k, v]) => `${FIELDS[k].label} ${num(n(node.data, k))} → ${num(Number(v))}`).join(', ');
+    ideas.push({ id: node.id, name: node.data.name as string, change, patch, saturationRps: max.base * sat, next: atBreak(g2, scaled, sat).total.bottleneck });
+  }
+  return ideas.sort((a, b) => b.saturationRps - a.saturationRps).slice(0, 4);
 }

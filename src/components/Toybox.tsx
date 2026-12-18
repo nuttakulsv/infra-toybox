@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Background, BackgroundVariant, Controls, MiniMap, ReactFlow, ReactFlowProvider, addEdge, useEdgesState, useNodesInitialized, useNodesState, useReactFlow, type Connection, type XYPosition } from '@xyflow/react';
 import { CATEGORY_COLOR, KIND, KINDS, fmt, fmtMs, newNodeData, type NodeData } from '@/sim/catalog';
-import { advance, findMax, simulate, type Graph, type Live, type SimResult, type Strategy } from '@/sim/engine';
+import { advance, findMax, simulate, upgradeIdeas, type Graph, type Live, type SimResult, type Strategy, type Upgrade } from '@/sim/engine';
 import { TEMPLATES } from '@/sim/templates';
 import { sanitizeDesign } from '@/sim/design';
 import { BoxNodeView, FlowEdgeView, LIMIT_LABEL, MOOD_FACE, SimContext, ToyNodeView, type FlowEdge, type ToyNode } from './parts';
@@ -70,6 +70,7 @@ function App() {
   const [pattern, setPattern] = useState<Pattern>('steady');
   const [history, setHistory] = useState<Sample[]>([]);
   const [maxInfo, setMaxInfo] = useState<ReturnType<typeof findMax> | 'none'>();
+  const [ideas, setIdeas] = useState<Upgrade[] | 'busy'>();
   const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
   const [dbOn, setDbOn] = useState(false);
   const [filter, setFilter] = useState('');
@@ -91,6 +92,7 @@ function App() {
     setLive({});
     setHistory([]);
     setMaxInfo(undefined);
+    setIdeas(undefined);
   };
   // every design from outside (share link, file, localStorage) goes through the same allowlist; throws if invalid
   const load = useCallback(
@@ -272,6 +274,18 @@ function App() {
     if (selNode) rf.deleteElements({ nodes: [{ id: selNode.id }] });
     else if (selEdge) rf.deleteElements({ edges: [{ id: selEdge.id }] });
   };
+  // find the max now, then try upgrades a tick later so the number shows up at once
+  const measure = (g: Graph) => {
+    const max = findMax(g, liveRef.current);
+    setMaxInfo(max ?? 'none');
+    setIdeas(max ? 'busy' : undefined);
+    if (max) setTimeout(() => setIdeas(upgradeIdeas(g, liveRef.current, max)), 30);
+  };
+  const applyIdea = (u: Upgrade) => {
+    rf.updateNodeData(u.id, u.patch);
+    measure({ ...graph, nodes: graph.nodes.map((x) => (x.id === u.id ? { ...x, data: { ...x.data, ...u.patch } } : x)) });
+    say(`${u.name}: ${u.change}`);
+  };
   const selectNode = (id: string) => {
     setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id })));
     setEdges((es) => es.map((e) => ({ ...e, selected: false })));
@@ -330,7 +344,7 @@ function App() {
           <select className="pill" value={pattern} onChange={(e) => setPattern(e.target.value as Pattern)} aria-label="Traffic pattern">
             {Object.entries(PATTERNS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
           </select>
-          <button className="pill accent" onClick={() => setMaxInfo(findMax(graph, liveRef.current) ?? 'none')}>🔍 How much can it take?</button>
+          <button className="pill accent" onClick={() => measure(graph)}>🔍 How much can it take?</button>
           <div className="grow" />
           <button className="pill" onClick={share} disabled={!dbOn} title={dbOn ? 'Save a snapshot and copy a share link' : 'Sharing needs DATABASE_URL on the server'}>🔗 Share</button>
           <button className="pill" onClick={exportJson}>⬇ Export</button>
@@ -421,7 +435,7 @@ function App() {
               <>
                 <p className="big">≈ {fmt(maxInfo.saturationRps)} rps</p>
                 <p>
-                  before errors pass 1% or latency passes 1 s. Plan for about <b>{fmt(maxInfo.plannedRps)} rps</b>, where every part stays under 70% busy (room for spikes and a lost pod).
+                  before errors rise more than 1% or latency passes 1 s (or doubles, if your system is slow even when idle). Plan for about <b>{fmt(maxInfo.plannedRps)} rps</b>, where every part stays under 70% busy (room for spikes and a lost pod).
                 </p>
                 <p>
                   At that load about <b>{fmt(maxInfo.concurrent, 1)}</b> requests are in flight at once, roughly <b>{fmt(maxInfo.plannedRps * THINK_SEC)}</b> active users if each clicks every {THINK_SEC} s.
@@ -430,6 +444,26 @@ function App() {
                   <p>
                     Breaks first: <a onClick={() => selectNode(maxInfo.breaksAt!.id)}>{maxInfo.breaksAt.name}</a> ({LIMIT_LABEL[maxInfo.breaksAt.limit]}).
                   </p>
+                )}
+                {ideas === 'busy' && <p className="muted small">Trying upgrades…</p>}
+                {Array.isArray(ideas) && ideas.length > 0 && (
+                  <div className="ideas">
+                    <p><b>What if you upgrade?</b> Each line doubles one thing and measures again:</p>
+                    {ideas.map((u) => (
+                      <div className="idea" key={u.id + u.change}>
+                        <div>
+                          <a onClick={() => selectNode(u.id)}>{u.name}</a>: {u.change}
+                          <br />
+                          <b>≈ {fmt(u.saturationRps)} rps</b> (×{(u.saturationRps / maxInfo.saturationRps).toFixed(1)})
+                          {u.next && <span className="muted">, then {u.next.name} ({LIMIT_LABEL[u.next.limit]})</span>}
+                        </div>
+                        <button className="btn" onClick={() => applyIdea(u)}>Apply</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {Array.isArray(ideas) && ideas.length === 0 && maxInfo.breaksAt && (
+                  <p className="muted small">Doubling specs doesn't move this one. Change the design instead: cache it, make fewer calls, or move work to a queue.</p>
                 )}
                 <button className="btn" onClick={() => setTraffic(Number((maxInfo.saturationRps / maxInfo.base).toPrecision(2)))}>Set traffic to that and watch</button>
                 <p className="muted small">Autoscaled services count at their HPA max. Change something (runtime, vCPU, workers, DB) and press again.</p>

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { newNodeData, type Value } from './catalog.ts';
-import { simulate, advance, findMax, type Graph, type Live } from './engine.ts';
+import { simulate, advance, findMax, upgradeIdeas, type Graph, type Live } from './engine.ts';
 
 // tiny builder: chain('users', 'nginx', 'go', 'postgres') etc.
 function graph(spec: [string, string, Record<string, Value>?, string?][], links: [string, string, number?][]): Graph {
@@ -137,4 +137,29 @@ test('cache hit rate shields the database', () => {
     [['u', 'app'], ['app', 'c'], ['c', 'db']],
   );
   assert.ok(Math.abs(simulate(g).edges.e2.rps - 100) < 1);
+});
+
+test('upgrade ideas: NestJS on one worker needs pods or vCPU+workers, not vCPU alone', () => {
+  const g = api('nestjs');
+  const max = findMax(g)!;
+  const ideas = upgradeIdeas(g, {}, max);
+  const pods = ideas.find((i) => i.id === 'app' && i.patch.replicas === 4);
+  assert.ok(pods && pods.saturationRps > max.saturationRps * 1.8, JSON.stringify(ideas));
+  assert.ok(ideas.some((i) => i.patch.vCPU === 2 && i.patch.workers === 2));
+  assert.ok(!ideas.some((i) => Object.keys(i.patch).join() === 'vCPU'), 'vCPU alone does nothing for one event loop');
+});
+
+test('upgrade ideas look behind a dry pool at the busy database', () => {
+  const g = graph([['u', 'users', { rps: 300 }], ['app', 'spring'], ['db', 'postgres', { queryMs: 0.2 }]], [['u', 'app'], ['app', 'db', 21]]);
+  const max = findMax(g)!;
+  assert.equal(max.breaksAt?.limit, 'db-pool');
+  const ideas = upgradeIdeas(g, {}, max);
+  assert.equal(ideas[0]?.id, 'db', JSON.stringify(ideas));
+});
+
+test('a slow-by-design dependency does not make the max zero', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['app', 'go'], ['llm', 'llm']], [['u', 'app'], ['app', 'llm']]);
+  const max = findMax(g)!;
+  assert.ok(max.saturationRps > 30 && max.saturationRps < 60, `${max.saturationRps}`); // 50 rps rate limit, 1% errors normal
+  assert.equal(max.breaksAt?.limit, 'rate-limit');
 });
