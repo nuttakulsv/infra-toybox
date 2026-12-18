@@ -127,7 +127,20 @@ export const FIELDS: Record<string, Field> = {
   workingSetGB: { label: 'Hot data size', type: 'number', min: 0, step: 1, unit: 'GB', help: 'if it does not fit in RAM, queries go to disk' },
   perInstance: { label: 'Throughput per broker', type: 'number', min: 1, step: 1000, unit: 'msg/s' },
   fanout: { label: 'Fan-out (pub/sub)', type: 'toggle', help: 'on: every consumer gets every message. off: consumers share the work' },
-  maxReceives: { label: 'Deliveries before DLQ', type: 'number', min: 1, max: 1000, step: 1, help: 'a message is deleted only when its consumer succeeds; a failed one comes back after the visibility timeout, this many times, then goes to the dead-letter queue (SQS maxReceiveCount, RabbitMQ delivery-limit)' },
+  handlers: {
+    label: 'Handlers',
+    type: 'select',
+    options: [
+      { value: 'async', label: 'async, non-blocking I/O' },
+      { value: 'threadpool', label: 'plain def / sync (thread pool, 40)' },
+      { value: 'blocking', label: 'async with sync I/O (blocks the loop)' },
+    ],
+    help: "how request code waits on I/O. A plain def route runs in Starlette's thread pool (40 threads per process); a sync client (requests, psycopg2) inside async code stops the loop for the whole round trip, so a process serves one request at a time",
+    show: (d) => RUNTIMES[d.runtime as string]?.model === 'event-loop',
+  },
+  partitions: { label: 'Partitions', type: 'number', min: 1, max: 10000, step: 1, help: "a consumer group reads each partition with one consumer, in order: it works on at most this many messages at once however many consumers it runs (extra ones sit idle). The broker's own default is 1" },
+  concurrency: { label: 'Jobs at once', type: 'number', min: 0, max: 10000, step: 1, help: "messages one pod works on together (BullMQ concurrency, Celery -c, Sidekiq threads, a Go worker pool). Throughput = this ÷ time per job (Little's law). 0 = no limit", show: (d) => d.kind === 'worker' },
+  maxReceives: { label: 'Deliveries before DLQ', type: 'number', min: 1, max: 1000, step: 1, help: 'a message is deleted only when its consumer succeeds; a failed one comes back after the visibility timeout, this many times, then goes to the dead-letter queue (SQS maxReceiveCount, RabbitMQ delivery-limit). Kafka: the failed record is retried while its partition waits, then skipped or sent to a dead-letter topic (Spring DefaultErrorHandler: 10 tries)' },
   pullLimit: { label: 'Consumer rate limit', type: 'number', min: 0, step: 5, unit: 'msg/s', help: '0 = off. Consumers take at most this many per second in all (BullMQ limiter, Celery rate_limit, Lambda max concurrency), to keep a rate-limited API behind them happy: the rest waits in the backlog' },
   jetstream: { label: 'JetStream (stored)', type: 'toggle', help: 'off = core NATS: at most once, so a subscriber that is offline or too slow misses those messages for good. on = a stored stream that consumers replay from' },
   errorRate: { label: 'Error rate', type: 'number', min: 0, max: 1, step: 0.01 },
@@ -177,7 +190,7 @@ export type Kind = {
   defaults: Record<string, Value>;
 };
 
-const svcFields = ['runtime', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'blockMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
+const svcFields = ['runtime', 'handlers', 'concurrency', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'blockMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
 const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   runtime,
   replicas: 2,
@@ -188,6 +201,7 @@ const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   cpuMs: 0.5,
   waitMs: 0,
   blockMs: 0,
+  handlers: 'async',
   dbPool: runtime === 'go' ? 0 : runtime === 'dotnet' ? 100 : 10, // database/sql: unlimited, Npgsql: 100, Hikari/pg/sqlx: 10
   parallel: false,
   retries: 0,
@@ -258,7 +272,7 @@ export const KINDS: Kind[] = [
   { id: 'rails', label: 'Rails', emoji: '💎', role: 'service', category: 'Services', blurb: 'Puma workers x threads, GVL limits CPU per worker.', fields: svcFields, defaults: svcDefaults('rails') },
   { id: 'nextjs', label: 'Next.js (SSR)', emoji: '🖼️', role: 'service', category: 'Services', blurb: 'Server-side rendering is CPU heavy.', fields: svcFields, defaults: svcDefaults('nextjs', { cpuMs: 2 }) },
   { id: 'monolith', label: 'Monolith', emoji: '🏰', role: 'service', category: 'Services', blurb: 'One app does everything: simple to run, scales as one piece.', fields: svcFields, defaults: svcDefaults('nestjs', { replicas: 2, vCPU: 2, ramGB: 2, cpuMs: 3 }) },
-  { id: 'worker', label: 'Worker / consumer', emoji: '👷', role: 'service', category: 'Services', blurb: 'Pulls jobs from a queue. Its speed decides the backlog.', fields: svcFields, defaults: svcDefaults('go', { replicas: 1, cpuMs: 5 }) },
+  { id: 'worker', label: 'Worker / consumer', emoji: '👷', role: 'service', category: 'Services', blurb: 'Pulls jobs from a queue. Its speed decides the backlog.', fields: svcFields, defaults: svcDefaults('go', { replicas: 1, cpuMs: 5, concurrency: 10 }) },
 
   // data
   { id: 'postgres', label: 'PostgreSQL', emoji: '🐘', role: 'database', category: 'Data', blurb: 'Process per connection: keep max_connections modest, use a pooler.', fields: dbFields, defaults: db(0.15, 0.8, 100) },
@@ -272,7 +286,7 @@ export const KINDS: Kind[] = [
   { id: 's3', label: 'Object storage', emoji: '🪣', role: 'external', category: 'Data', blurb: 'S3-style blobs: huge throughput, tens of ms per request.', fields: extFields, defaults: { latencyMs: 30, rateLimit: 5500, errorRate: 0 } },
 
   // messaging
-  { id: 'kafka', label: 'Kafka topic', emoji: '📜', role: 'queue', category: 'Messaging', blurb: 'Durable log. Each consumer group reads everything.', fields: queueFields, defaults: { instances: 3, perInstance: 80000, latencyMs: 5, fanout: true, pullLimit: 0 } },
+  { id: 'kafka', label: 'Kafka topic', emoji: '📜', role: 'queue', category: 'Messaging', blurb: 'Durable log. Each consumer group reads everything.', fields: [...queueFields, 'partitions', 'maxReceives'], defaults: { instances: 3, perInstance: 80000, latencyMs: 5, fanout: true, pullLimit: 0, partitions: 12, maxReceives: 10 } },
   { id: 'rabbitmq', label: 'RabbitMQ queue', emoji: '🐰', role: 'queue', category: 'Messaging', blurb: 'Work queue: consumers share messages.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 12000, latencyMs: 4, fanout: false, maxReceives: 20, pullLimit: 0 } },
   { id: 'sqs', label: 'SQS queue', emoji: '📮', role: 'queue', category: 'Messaging', blurb: 'Managed queue, scales by itself.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 1e7, latencyMs: 15, fanout: false, maxReceives: 5, pullLimit: 0 } },
   { id: 'nats', label: 'NATS', emoji: '📡', role: 'queue', category: 'Messaging', blurb: 'Lightweight pub/sub. Core NATS keeps nothing: turn on JetStream to store.', fields: [...queueFields, 'jetstream'], defaults: { instances: 3, perInstance: 200000, latencyMs: 1, fanout: true, jetstream: false, pullLimit: 0 } },

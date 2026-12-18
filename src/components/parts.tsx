@@ -14,6 +14,7 @@ export const MOOD_FACE: Record<Mood, string> = { idle: '😴', chill: '😊', bu
 export const LIMIT_LABEL: Record<string, string> = {
   cpu: 'CPU',
   'blocked-loop': 'a blocked event loop',
+  concurrency: 'jobs at once (concurrency)',
   threads: 'request threads',
   'db-pool': 'DB connection pool',
   'max-connections': 'max_connections',

@@ -11,6 +11,7 @@ export type CodeAnalysis = {
   cryptoMs: number;       // password hashing: native code, on a thread pool in Node/Bun
   syncOverAsync: boolean; // C# .Result / .Wait() on a Task
   pinned: boolean;        // Java synchronized around blocking I/O (pins virtual threads before JDK 24)
+  handlers?: 'async' | 'threadpool' | 'blocking'; // Python: async def, plain def (thread pool), or sync I/O inside async def
   findings: Finding[];
 };
 
@@ -245,6 +246,10 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
   const lines = sourceLines(rawLines);
   const language = detectLanguage(lines.map(line => line.text).join('\n'));
   const result: CodeAnalysis = { language, cpuMs: 0, dbCalls: 0, cacheCalls: 0, httpCalls: 0, publishes: 0, waitMs: 0, blockMs: 0, cryptoMs: 0, syncOverAsync: false, pinned: false, findings: [] };
+  // sync clients (requests, psycopg2, boto3) wait for the whole round trip without yielding to the loop
+  const syncIO = /\b(?:requests|httpx)\.(?:get|post|put|patch|delete|head|request)\s*\(|\burllib\.request\.urlopen\s*\(|\bpsycopg2?\.connect\s*\(|\b(?:cursor|cur)\.execute\s*\(|\bboto3\.client\s*\(|\.(?:get_object|put_object|get_item|put_item|send_message)\s*\(/;
+  // FastAPI/Starlette run a plain `def` route in a thread pool (anyio: 40 threads per process)
+  const route = /^\s*@\w+\.(?:get|post|put|patch|delete|api_route)\s*\(/;
   // Python: is this line inside an `async def` (the nearest def above it with less indentation)?
   const indent = (i: number) => rawLines[i].length - rawLines[i].trimStart().length;
   const inAsyncDef = (i: number) => {
@@ -319,6 +324,17 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
         add('warn', language === 'ts'
           ? `Password hashing ≈ ${ms} ms of CPU on the libuv pool (UV_THREADPOOL_SIZE, 4 per process)`
           : `Password hashing ≈ ${ms} ms of CPU per call`, line);
+      }
+    }
+    if (language === 'python') {
+      const io = syncIO.exec(text);
+      if (io && !/\bawait\s+$/.test(text.slice(0, io.index)) && inAsyncDef(index)) {
+        if (result.handlers !== 'blocking') add('bad', 'Sync I/O (requests, psycopg2, boto3) inside async def holds the event loop for the whole round trip: each process serves one request at a time. Use httpx.AsyncClient / asyncpg / aioboto3, or a plain def handler', line);
+        result.handlers = 'blocking';
+      }
+      if (route.test(text) && index + 1 < rawLines.length && /^\s*def\b/.test(lines[index + 1].text) && !result.handlers) {
+        result.handlers = 'threadpool';
+        add('warn', 'A plain def route runs in the thread pool: 40 threads per process by default, each held for the whole request', line + 1);
       }
     }
     if (language === 'csharp' && /\.Result\b|\.Wait\(\s*\)|GetAwaiter\(\)\.GetResult\(\)/.test(text)) {

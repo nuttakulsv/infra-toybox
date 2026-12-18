@@ -668,3 +668,56 @@ test('notes: a blocked loop is not CPU, and a pool that is not busy is not "runn
   const p = simulate(graph([['u', 'users', { rps: 100 }], ['api', 'go', { dbPool: 2, replicas: 1 }], ['db', 'postgres']], [['u', 'api'], ['api', 'db']]));
   assert.ok(!p.nodes.api.notes.some((x) => /runs dry/.test(x)));
 });
+
+test('a crashed process refuses at once, a dead zone answers nothing and drains the callers threads', () => {
+  const build = (o: { pdown?: boolean; zdown?: boolean }) =>
+    graph(
+      [['u', 'users', { rps: 800 }], ['api', 'spring', { replicas: 2 }], ['z', 'zone', { down: !!o.zdown }], ['pay', 'payment', { rateLimit: 0, errorRate: 0, down: !!o.pdown }, 'z'], ['db', 'postgres']],
+      [['u', 'api'], ['api', 'db'], ['api', 'pay', 0.2]],
+    );
+  const crashed = simulate(build({ pdown: true }));
+  assert.ok(Math.abs(crashed.total.errorRate - 0.2) < 0.01 && crashed.nodes.api.latency < 10, 'RST: only the calls to it fail, fast');
+  const g = build({ zdown: true });
+  const dead = simulate(g);
+  assert.equal(dead.nodes.api.limit, 'threads');
+  assert.ok(dead.total.errorRate > 0.7, `calls hang until the timeout and use up every thread (${dead.total.errorRate})`);
+  assert.ok(Math.abs(traceTail(g, dead)!.okRate - (1 - dead.total.errorRate)) < 0.03);
+});
+
+test("a worker does concurrency ÷ job time (Little's law); the wait stays in the queue", () => {
+  const g = graph([['u', 'users', { rps: 150 }], ['q', 'sqs'], ['w', 'worker', { concurrency: 10 }], ['x', 'payment', { latencyMs: 2500, rateLimit: 0, errorRate: 0 }]], [['u', 'q'], ['q', 'w'], ['w', 'x']]);
+  const s = simulate(g);
+  assert.ok(Math.abs(s.nodes.w.in - 3.8) < 0.3, `10 jobs ÷ 2.5 s ≈ 4/s, pulled at ~95% (${s.nodes.w.in})`);
+  assert.equal(s.nodes.w.limit, 'concurrency');
+  assert.ok(s.nodes.w.success > 0.99 && s.nodes.w.latency < 2600, 'nothing queues inside the worker');
+  assert.ok((s.nodes.q.lag ?? 0) > 140);
+});
+
+test('a Kafka consumer group works on at most one message per partition: extra pods sit idle', () => {
+  const took = (replicas: number) => simulate(graph([['u', 'users', { rps: 1000 }], ['k', 'kafka', { partitions: 12 }], ['w', 'worker', { replicas, cpuMs: 20, concurrency: 0 }]], [['u', 'k'], ['k', 'w']])).nodes.w.in;
+  assert.ok(took(12) > 1.8 * took(6));
+  assert.ok(took(24) < 1.1 * took(12), `${took(24)} vs ${took(12)}`);
+});
+
+test('a Kafka record that fails is retried, then skipped or dead-lettered, and background capacity says so', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['api', 'go'], ['q', 'kafka'], ['w', 'worker'], ['x', 'payment', { down: true }]], [['u', 'api'], ['api', 'q'], ['q', 'w'], ['w', 'x']]);
+  const r = simulate(g);
+  assert.ok((r.nodes.q.dlq ?? 0) > 1, `dlq ${r.nodes.q.dlq}`);
+  assert.ok(r.nodes.q.notes.some((x) => /retried while its partition waits/.test(x)));
+  assert.ok((findMax(g)?.backgroundRps ?? Infinity) < 1);
+});
+
+test('analyzer: a sync client inside async def blocks the loop, a plain def route uses the thread pool', () => {
+  const head = 'import requests\nfrom fastapi import FastAPI\napp = FastAPI()\n\n@app.get("/x")\n';
+  assert.equal(analyzeCode(`${head}async def x():\n    return requests.get("https://a.example/y").json()\n`).handlers, 'blocking');
+  assert.equal(analyzeCode(`${head}def x():\n    return requests.get("https://a.example/y").json()\n`).handlers, 'threadpool');
+  assert.equal(analyzeCode(`${head}async def x():\n    r = await client.get("https://a.example/y")\n    return r.json()\n`).handlers, undefined);
+});
+
+test('one request at a time per process when sync I/O holds the loop; 40 at a time on the thread pool', () => {
+  const cap = (handlers: string) => simulate(graph([['u', 'users', { rps: 5 }], ['api', 'fastapi', { replicas: 1, handlers }], ['dep', 'payment', { latencyMs: 100, rateLimit: 0, errorRate: 0 }]], [['u', 'api'], ['api', 'dep']])).nodes.api;
+  const held = cap('blocking');
+  assert.equal(held.limit, 'blocked-loop');
+  assert.ok(held.capacity > 8 && held.capacity < 11, `1 process × 1000 / ~100 ms (${held.capacity})`);
+  assert.ok(cap('threadpool').capacity > 30 * held.capacity || cap('threadpool').limit === 'cpu');
+});

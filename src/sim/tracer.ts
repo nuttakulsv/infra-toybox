@@ -172,6 +172,8 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         }
         return { end, ok };
       };
+      // a crashed process refuses at once; a dead machine never answers, so the caller waits out its deadline
+      if (st.silent) return done(Math.min(deadline, t0 + 127000), false, 'no answer, its machine is down');
       if (!tp || st.mood === 'dead') return done(t0 + 1, false, 'down');
       const own = ownTime(tp);
       if (span) span.parts = own.parts;

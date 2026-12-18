@@ -114,8 +114,8 @@ export const TEMPLATES: Template[] = [
         toy('catalog-db', 'mongodb', 1160, 240),
         toy('orders-db', 'postgres', 1160, 390),
         toy('payments-db', 'postgres', 1160, 680),
-        toy('order-events', 'kafka', 1160, 530),
-        toy('notifier', 'worker', 1380, 530),
+        toy('order-events', 'kafka', 1160, 530, { partitions: 32 }),
+        toy('notifier', 'worker', 1380, 530, { concurrency: 50 }), // mostly waiting on the push API: many jobs at once
         toy('chat-sms', 'messaging-api', 1600, 530),
         toy('payment-provider', 'payment', 1160, 840),
       ],
@@ -174,8 +174,8 @@ export const TEMPLATES: Template[] = [
       nodes: [
         toy('users', 'users', 0, 240, { rps: 300 }),
         toy('events-api', 'go', 300, 240),
-        toy('events', 'kafka', 650, 240, { fanout: true }),
-        toy('email-worker', 'worker', 980, 60, { replicas: 2 }),
+        toy('events', 'kafka', 650, 240, { fanout: true, partitions: 64 }), // enough for the slow email consumer group
+        toy('email-worker', 'worker', 980, 60, { replicas: 2, concurrency: 40 }),
         toy('analytics-worker', 'worker', 980, 240, { replicas: 2 }),
         toy('search-indexer', 'worker', 980, 420, { replicas: 1, cpuMs: 20 }),
         toy('chat-sms', 'messaging-api', 1310, 60),
@@ -236,7 +236,7 @@ export const TEMPLATES: Template[] = [
         toy('answer-cache', 'redis', 650, 50, { hitRate: 0.45 }),
         toy('app-db', 'postgres', 650, 230),
         toy('ai-jobs', 'sqs', 650, 410, { pullLimit: 45 }), // a queue only buffers: the worker is held under the LLM quota
-        toy('ai-worker', 'worker', 980, 410, { runtime: 'go' }),
+        toy('ai-worker', 'worker', 980, 410, { runtime: 'go', concurrency: 120 }), // each job waits seconds on the LLM
         toy('llm-api', 'llm', 1320, 50, { rateLimit: 50 }),
       ],
       edges: [

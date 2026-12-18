@@ -216,6 +216,10 @@ function CodePanel({ node, edges, nodes, onNodeData, onEdgeData }: { node: ToyNo
       patch.syncOverAsync = result.syncOverAsync;
       if (result.syncOverAsync) done.push('blocks on async');
     }
+    if (RUNTIMES[node.data.runtime as string]?.model === 'event-loop') {
+      patch.handlers = result.handlers ?? 'async'; // code that waits properly puts it back
+      if (result.handlers) done.push(result.handlers === 'blocking' ? 'sync I/O blocks the loop' : 'def routes on the thread pool');
+    }
     if (node.data.runtime === 'spring-vt') {
       patch.pinned = result.pinned;
       if (result.pinned) done.push('pinned virtual threads');
