@@ -209,7 +209,7 @@ function App() {
     const tick = (step = true) => {
       const dt = running && step ? (TICK_MS / 1000) * speed : 0;
       clock.current += dt;
-      const r = simulate(g, { scale: traffic * PATTERNS[pattern].at(clock.current), live: liveRef.current });
+      const r = simulate(g, { scale: traffic * PATTERNS[pattern].at(clock.current), live: liveRef.current, dt });
       if (running) {
         liveRef.current = advance(g, liveRef.current, r, dt);
         setHistory((h) => [...h.slice(-119), { in: r.total.in, ok: r.total.ok, lat: r.total.latency }]);

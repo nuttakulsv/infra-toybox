@@ -176,7 +176,8 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     // keeps pathological designs (deep chains, retries at every level) from freezing the page.
     let work = 0;
     // `caller`: the service that looked in this cache, and fetches a miss itself (cache-aside)
-    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string, caller?: TailParams): { end: number; ok: boolean } => {
+    // `missed`: this lookup already missed once; a retry after its fetch failed finds the key still missing
+    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string, caller?: TailParams, missed = false): { end: number; ok: boolean; miss?: boolean } => {
       if (++work > MAX_HOPS || t0 >= deadline) return { end: t0, ok: false };
       const node = byId.get(id)!;
       const st = res.nodes[id];
@@ -215,8 +216,10 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       if (kind === 'queue') return done(t, true, 'enqueued, consumers run async');
       if (kind === 'router' || kind === 'cache' || kind === 'source') {
         const hit = kind === 'router' ? num(d.cacheHit) : kind === 'cache' ? num(d.hitRate) : 0;
-        if (hit > 0 && r() < hit) return done(t, true, 'cache hit');
+        if (hit > 0 && !missed && r() < hit) return done(t, true, 'cache hit');
         if (!kids.length) return done(t, true);
+        // (a miss is marked, so the caller's retry fetches again instead of looking again)
+        const tag = (x: { end: number; ok: boolean }) => (kind === 'cache' ? { ...x, miss: true } : x);
         const e = pick(kids);
         if (!e) return kind === 'source' ? done(t, true) : done(t, false, 'no healthy target');
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2;
@@ -233,14 +236,14 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         if (res2.end > lim || (!res2.ok && res2.end >= lim)) { // late, or nothing answered before the limit
           // nothing answered the connect: nginx and ingress-nginx try another upstream that does answer
           const alt = T && NEXT_UPSTREAM.has(String(d.kind)) && d.algorithm !== 'path' && res.nodes[e.target]?.silent ? pick(kids.filter((k) => !res.nodes[k.target]?.silent)) : undefined;
-          if (!alt) return done(lim + half, false, 'upstream timed out (504)');
+          if (!alt) return tag(done(lim + half, false, 'upstream timed out (504)'));
           const half2 = (res.edges[alt.id]?.hopMs ?? 0) / 2;
           const lim2 = Math.min(deadline, lim + half + T![1]);
           const res3 = visit(alt.target, lim + half + half2, depth + 1, next, lim2);
           if (res3.end > lim2) return done(lim2 + half2, false, 'upstream timed out (504)');
           return done(res3.end + half2, res3.ok);
         }
-        return done(res2.end + half, res2.ok);
+        return tag(done(res2.end + half, res2.ok));
       }
       // services (and anything else that calls on): every outgoing edge, N calls each
       const retries = kind === 'service' ? num(d.retries) : 0;
@@ -250,6 +253,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2; // cross-AZ / cross-region: half out, half back
         let tt = at;
         const wire = res.edges[e.id]?.connect; // opening a connection first, or being refused one
+        let missed = false;
         for (let a = 0; a <= retries && tt < until && work <= MAX_HOPS; a++) {
           tt = connAt(tp, e.target, tt, until);
           if (wire && wire.refuse > 0 && r() < wire.refuse) {
@@ -257,9 +261,10 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
             continue;
           }
           if (wire && wire.p > 0 && r() < wire.p) tt += wire.ms;
-          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined, tp);
+          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined, tp, missed);
           tt = res2.end + half;
           if (res2.ok) return { end: tt, ok: true };
+          missed ||= !!res2.miss;
         }
         return { end: tt, ok: false };
       };

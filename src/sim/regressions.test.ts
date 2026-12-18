@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { newNodeData, RUNTIMES, type Value } from './catalog.ts';
-import { advance, deployPhase, findMax, simulate, type Graph, type Live } from './engine.ts';
+import { advance, deployPhase, findMax, simulate, upgradeIdeas, type Graph, type Live } from './engine.ts';
 import { analyzeCode } from './analyzer.ts';
 import { TEMPLATES } from './templates.ts';
 import { traceTail } from './tracer.ts';
@@ -943,4 +943,73 @@ test('round 13: Kafka members keep their partitions, SQS brings hidden messages 
   let lr: Live = { api: { deploy: { strategy: 'rolling', t: 0, badRate: 1 } } };
   for (let t = 0; t < 8; t++) lr = advance(rg, lr, simulate(rg, { live: lr }), 1);
   assert.ok(lr.api.deploy?.stuck && lr.api.deploy.t === 0);
+});
+
+test('round 14: the clock keeps its books: no time moves nothing, a long tick drains no more than is there, SQS judges what it delivers', () => {
+  // the first tick after Play has dt = 0
+  const ai = TEMPLATES.find((t) => t.id === 'ai-app')!.build() as Graph;
+  let live: Live = advance(ai, {}, simulate(ai, { dt: 0 }), 0);
+  for (let t = 0; t < 10; t++) live = advance(ai, live, simulate(ai, { live, dt: 0.5 }), 0.5);
+  assert.ok(Object.values(simulate(ai, { live }).nodes).every((s) => Number.isFinite(s.in) && Number.isFinite(s.backlog ?? 0)));
+  // ten queued messages move to the next queue exactly once, whatever the tick
+  for (const dt of [1, 2.5, 10]) {
+    const g = graph([['u', 'users', { rps: 0 }], ['q1', 'rabbitmq'], ['w', 'worker'], ['q2', 'rabbitmq']], [['u', 'q1'], ['q1', 'w'], ['w', 'q2']]);
+    let lq: Live = { q1: { backlogs: { '*': 10 }, backlog: 10 } };
+    for (let t = 0; t < 10; t += dt) lq = advance(g, lq, simulate(g, { live: lq, dt }), dt);
+    assert.ok(Math.abs((lq.q2?.backlog ?? 0) - 10) < 0.5, `dt ${dt}: ${lq.q2?.backlog}`);
+  }
+  // ten messages fail once, come back 30 s later and fail again: hidden again, then dead-lettered (maxReceives 2)
+  const sq = (rps: number) => graph([['u', 'users', { rps }], ['q', 'sqs', { maxReceives: 2 }], ['w', 'worker'], ['p', 'payment', { errorRate: 1, latencyMs: 1 }]], [['u', 'q'], ['q', 'w'], ['w', 'p']]);
+  let ls: Live = { q: { hidden: [] } };
+  ls = advance(sq(10), ls, simulate(sq(10), { live: ls }), 1);
+  let dead = 0;
+  for (let t = 0; t < 70; t++) {
+    const r = simulate(sq(0), { live: ls });
+    dead += r.nodes.q.dlq ?? 0;
+    ls = advance(sq(0), ls, r, 1);
+  }
+  assert.ok(Math.abs(dead - 10) < 0.5, `${dead}`);
+});
+
+test('round 14: retries fetch again, pools see only reachable queries, and capacity counts what can really scale or pass', () => {
+  // half the lookups miss and the LLM takes 10 a second: 50 hits plus 10 generations, retried or not
+  const llm = graph([['u', 'users', { rps: 100 }], ['api', 'go', { retries: 1 }], ['c', 'redis', { hitRate: 0.5 }], ['m', 'llm', { rateLimit: 10, errorRate: 0 }]], [['u', 'api'], ['api', 'c'], ['c', 'm']]);
+  const lr = simulate(llm);
+  assert.ok(Math.abs(lr.nodes.api.success - 0.6) < 0.03 && Math.abs(traceTail(llm, lr, { n: 4000 })!.okRate - 0.6) < 0.03, `${lr.nodes.api.success}`);
+  // a single event loop on 4 vCPU never reaches the HPA target: no capacity from pods it will never get
+  const ex = graph([['u', 'users', { rps: 1000 }], ['api', 'express', { workers: 1, vCPU: 4, replicas: 1, autoscale: true, minReplicas: 1, maxReplicas: 5 }]], [['u', 'api']]);
+  assert.ok(!upgradeIdeas(ex).some((x) => /Max replicas/.test(x.change)) && findMax(ex)!.saturationRps < 1500);
+  // A never gets to its queries (a 200 ms call first, 100 ms deadline): B keeps the connections
+  const b = (withA: boolean) => {
+    const nodes: [string, string, Record<string, Value>?][] = [['ub', 'users', { rps: 10 }], ['b', 'go', { reuseConns: true }], ['db', 'postgres', { maxConnections: 13, latencyMs: 20 }]];
+    const links: [string, string][] = [['ub', 'b'], ['b', 'db']];
+    if (withA) {
+      nodes.push(['ua', 'users', { rps: 1000 }], ['a', 'go', { timeoutMs: 100, reuseConns: true }], ['pay', 'payment', { latencyMs: 200, errorRate: 0 }]);
+      links.push(['ua', 'a'], ['a', 'pay'], ['a', 'db']);
+    }
+    return simulate(graph(nodes, links)).nodes.b.success;
+  };
+  assert.ok(b(true) > 0.99);
+  // two caches miss at once into one connection: 2 × 60 ms is past 100 ms
+  const two = graph([['u', 'users', { rps: 1 }], ['api', 'go', { replicas: 1, dbPool: 1, parallel: true, timeoutMs: 100 }], ['r', 'redis', { hitRate: 0 }], ['m', 'memcached', { hitRate: 0 }], ['db', 'postgres', { latencyMs: 60 }]], [['u', 'api'], ['api', 'r'], ['api', 'm'], ['r', 'db'], ['m', 'db']]);
+  assert.ok(simulate(two).nodes.api.success < 0.05);
+  // a gateway's rate limit is its capacity: it is the bottleneck, and raising it is the upgrade
+  const gw = graph([['u', 'users', { rps: 100 }], ['gw', 'apigw-managed', { rateLimit: 100 }], ['api', 'go']], [['u', 'gw'], ['gw', 'api']]);
+  assert.equal(findMax(gw)!.breaksAt?.id, 'gw');
+  assert.ok(upgradeIdeas(gw).some((x) => x.id === 'gw' && /Rate limit/.test(x.change)));
+});
+
+test('round 14: a Kafka partition moves whole, and a rollout keeps replicas minus maxUnavailable, Pending pods counted', () => {
+  const mk = (rps: number, aDown: boolean) => graph([['u', 'users', { rps }], ['k', 'kafka', { partitions: 2, fanout: false }], ['a', 'worker', { concurrency: 1, waitMs: 95, down: aDown }], ['b', 'worker'], ['c', 'worker']], [['u', 'k'], ['k', 'a'], ['k', 'b'], ['k', 'c']]);
+  let live: Live = {};
+  for (let t = 0; t < 3; t++) live = advance(mk(100, false), live, simulate(mk(100, false), { live }), 1);
+  const r = simulate(mk(0, true), { live });
+  assert.ok(Math.min(r.nodes.b.in, r.nodes.c.in) < 0.01 && Math.max(r.nodes.b.in, r.nodes.c.in) > 100, `${r.nodes.b.in} ${r.nodes.c.in}`);
+  // eight replicas, room for seven: the rollout runs on six, and never completes while one is Pending
+  const g = graph([['u', 'users', { rps: 100 }], ['n', 'k8s-node', { vCPU: 7, ramGB: 64 }], ['api', 'go', { replicas: 8 }, 'n']], [['u', 'api']]);
+  let lr: Live = { api: { deploy: { strategy: 'rolling', t: 0, badRate: 0 } } };
+  lr = advance(g, lr, simulate(g, { live: lr }), 1);
+  assert.match(simulate(g, { live: lr }).nodes.api.notes.join('\n'), /× 6 pod/);
+  for (let t = 0; t < 40; t++) lr = advance(g, lr, simulate(g, { live: lr }), 1);
+  assert.ok(lr.api.deploy?.waiting);
 });
