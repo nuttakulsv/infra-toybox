@@ -208,7 +208,13 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         let room = MAX_HOPS - work; // never line up more calls than the work cap lets run
         for (const e of kids) {
           const list = queues.get(e.target) ?? [];
-          for (let k = count(e); k > 0 && room > 0; k--, room--) list.push(e);
+          for (let k = count(e); k > 0; k--, room--) {
+            if (room <= 0) {
+              work = MAX_HOPS + 1; // more calls than we trace: the request counts as too big, not as a success
+              break;
+            }
+            list.push(e);
+          }
           queues.set(e.target, list);
         }
         let end = t;

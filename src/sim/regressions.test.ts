@@ -372,3 +372,49 @@ test('an upstream deadline over a slow parallel fan-out: fluid and tracer agree'
     assert.ok(Math.abs(1 - r.total.errorRate - traceTail(g, r)!.okRate) < 0.07, `B timeout ${to}`);
   }
 });
+
+// ---- round 6 ----
+
+test('a callee near saturation settles instead of swinging', () => {
+  const g = graph([['u', 'users', { rps: 500 }], ['a', 'go', { timeoutMs: 100 }], ['b', 'go'], ['db', 'postgres', pg]], [['u', 'a'], ['a', 'b', 2], ['b', 'db']]);
+  const r = simulate(g);
+  assert.ok(r.nodes.b.in < r.nodes.b.capacity, 'B ends up just under capacity: callers that time out skip their second call');
+  assert.ok(Math.abs(1 - r.total.errorRate - traceTail(g, r)!.okRate) < 0.06);
+});
+
+test('a database after a call that always times out gets no queries', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['app', 'go', { timeoutMs: 100 }], ['pay', 'payment', { latencyMs: 150, errorRate: 0, rateLimit: 0 }], ['db', 'postgres']], [['u', 'app'], ['app', 'pay'], ['app', 'db']]);
+  assert.ok(simulate(g).edges.e2.rps < 1);
+});
+
+test('a crashed service frees the shared database for the others', () => {
+  const g = graph(
+    [['ua', 'users', { rps: 700 }], ['ub', 'users', { rps: 1000 }], ['a', 'go', { replicas: 1, vCPU: 4, dbPool: 10 }], ['b', 'spring', { replicas: 1, vCPU: 4, dbPool: 10, ramGB: 0.5, cacheMB: 200 }], ['db', 'postgres', pg]],
+    [['ua', 'a'], ['ub', 'b'], ['a', 'db'], ['b', 'db']],
+  );
+  const r = simulate(g);
+  assert.equal(r.nodes.b.limit, 'heap');
+  assert.ok(r.nodes.a.served > 690 && r.nodes.a.success > 0.99);
+});
+
+test('a load balancer skips a service whose pods are all restarting', () => {
+  const g = graph([['u', 'users', { rps: 500 }], ['lb', 'alb'], ['a', 'go'], ['b', 'go']], [['u', 'lb'], ['lb', 'a'], ['lb', 'b']]);
+  const r = simulate(g, { live: { a: { deploy: { strategy: 'recreate', t: 1, badRate: 0 } } } });
+  assert.equal(r.edges.e1.rps, 0);
+  assert.equal(r.nodes.a.capacity, 0);
+  assert.ok(r.total.errorRate < 0.001);
+});
+
+test('calls in a row stop at the deadline', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['app', 'go', { timeoutMs: 1000 }], ['s3', 's3', { latencyMs: 60, errorRate: 0, rateLimit: 0 }]], [['u', 'app'], ['app', 's3', 32]]);
+  const calls = simulate(g).edges.e1.rps / 10;
+  assert.ok(calls > 15 && calls < 19, `about 17 of 32 calls start before 1 s: ${calls}`);
+});
+
+test('read replicas take no writes', () => {
+  const ok = (R: number) => {
+    const g = graph([['u', 'users', { rps: 5 }], ['app', 'go', { replicas: 1, dbPool: 20, parallel: true, timeoutMs: 100 }], ['db', 'postgres', { maxConnections: 10, readRatio: 0, readReplicas: R, latencyMs: 60 }]], [['u', 'app'], ['app', 'db', 20]]);
+    return 1 - simulate(g).total.errorRate;
+  };
+  assert.ok(ok(0) < 0.05 && ok(1) < 0.05, '20 parallel writes over 10 primary connections take two 60 ms waves');
+});

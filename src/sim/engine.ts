@@ -273,7 +273,8 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
     if (role(x.id) !== 'database' || x.data.managed) continue;
     const callers = new Set(edges.filter((e) => e.target === x.id && role(e.source) === 'service' && calls(e) > 0).map((e) => e.source));
     const want = [...callers].reduce((s, id) => s + svcPoolSlots(id), 0);
-    const max = n(x.data, 'maxConnections', 100) * n(x.data, 'shards', 1) * (1 + n(x.data, 'readReplicas'));
+    // max_connections is per server, and replicas only take reads: writes all need the primary's
+    const max = n(x.data, 'maxConnections', 100) * n(x.data, 'shards', 1) * (1 + n(x.data, 'readReplicas') * n(x.data, 'readRatio', 0.8));
     poolWant.set(x.id, want);
     poolShare.set(x.id, want > max ? max / want : 1);
   }
@@ -292,19 +293,23 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
   // each node's outgoing calls grouped by target: two edges to one place are just more calls
   const callsTo = new Map<string, { e: SimEdge; k: number; ids: string[] }[]>();
   const attemptsOf = new Map<string, number>(); // calls actually made on an edge per served request, last pass
+  const attemptsSwing = new Map<string, { step: number; last: number }>();
   // every service using a pooled database: its connections, calls and how much it would like to send
   // what a service would push at a given database wait: its own limits, and request slots held longer as
   // the wait grows (hold = slot time at the wait `w0` it was measured at)
-  type PoolUser = { conns: number; calls: number; hop: number; want: number; slots: number; hold: number; w0: number; tLeft: number; edges: string[] };
+  type PoolUser = { conns: number; calls: number; lanes: number; reach: number; hop: number; want: number; slots: number; hold: number; w0: number; tLeft: number; edges: string[] };
   // At database wait w (rest = its answer time without queueing): a request makes its queries until its
   // deadline, holding a connection for each one, and holds its slot that much longer than at wait w0.
-  const perReq = (u: PoolUser, rest: number, w: number) => Math.min(u.calls, u.tLeft / Math.max(0.1, rest + u.hop + w));
+  // (queries go out one at a time, or `lanes` at a time when parallel; the one running at the deadline counts,
+  // and only requests that get as far as the queries make any: `reach`)
+  const perReq = (u: PoolUser, rest: number, w: number) => u.reach * Math.min(u.calls, u.lanes * (0.5 + u.tLeft / Math.max(0.1, rest + u.hop + w)));
   const holdDb = (u: PoolUser, rest: number, w: number) => perReq(u, rest, w) * Math.max(0.1, rest + u.hop + w);
   const capOf = (u: PoolUser, rest: number, w: number) => (u.conns * 1000) / Math.max(1e-9, holdDb(u, rest, w));
   const pushes = (u: PoolUser, rest: number, w: number) => Math.min(u.want, (u.slots * 1000) / Math.max(0.1, u.hold + holdDb(u, rest, w) - holdDb(u, rest, u.w0)));
   const dbWait = new Map<string, { it: number; w: number }>(); // the database wait solved this pass
   const dbCapOf = new Map<string, Map<string, number>>(); // service -> database -> what its pool allows, last pass
   const dbSends = new Map<string, number>(); // queries per served request on a pooled-database wire, at the solved wait
+  const dbPrefix = new Map<string, { reach: number; spent: number }>(); // service>db: share of served requests that get to the queries, and when
   const dbUsers = new Map<string, Map<string, PoolUser>>();
   const queueOf = new Map<string, { mu: number; queues: number; servers: number; sMs: number; wait: number }>();
   let prevFlow: Record<string, number> = {};
@@ -318,7 +323,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
   // per-node scratch kept between passes
   const share = new Map<string, Map<string, number>>(); // router/cache/queue split shares per edge
   const ownMs = new Map<string, number>();
-  const workShape = new Map<string, { sMs: number; cv: number }>(); // service time and its variability
+  const workShape = new Map<string, { sMs: number; cv: number; poolMs: number }>(); // service time and its variability
   const svcInfo = new Map<string, { sMs: number; holdMs: number; timeoutMs: number; newShare: number; badRate: number }>();
   const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: { c: number; holdMs: number; share: number } }>();
   const queuesOf = new Map<string, { c: number; rho: number; wait: number }[]>(); // every queue in a node's own time
@@ -461,8 +466,12 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           // what limits it elsewhere (CPU, its other databases) limits what it can push here
           let want = Math.min(lamLoad, cpuCap0, poolCap);
           for (const [other, cap] of capsBefore) if (other !== db) want = Math.min(want, cap);
-          const me: PoolUser = { conns, calls: x.calls, hop: x.hop, want, slots: slots * up, hold: holdEst, w0: q?.wait ?? 0, tLeft, edges: x.edges };
-          users.set(id, me);
+          const pre = dbPrefix.get(`${id}>${db}`);
+          const lanes = d.parallel ? lanesOf(id)[db] ?? 1 : 1;
+          const me: PoolUser = { conns, calls: x.calls, lanes, reach: pre?.reach ?? 1, hop: x.hop, want, slots: slots * up, hold: holdEst, w0: q?.wait ?? 0, tLeft: pre ? Math.max(0, n(d, 'timeoutMs', 10000) - pre.spent) : tLeft, edges: x.edges };
+          // a crashed process (last pass) holds no connections and sends nothing; its own cap still counts
+          if (S[id].limit === 'memory' || S[id].limit === 'heap') users.delete(id);
+          else users.set(id, me);
           const rest = Math.max(0, S[db].latency - (q?.wait ?? 0)); // the database's answer time without queueing
           // Every pool on this database pushes against the same queue: solve them together, once a pass (with
           // what each wanted when last seen), or each one chases the others' last move and they never settle.
@@ -561,7 +570,11 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           warm: up > 0 ? upEff / up : 1,
           poolThreads: starving ? slots : undefined,
         };
-        if (rv.crash) {
+        if (up <= 0) {
+          mu = 0; // every pod stopped or still starting
+          muQueue = 0;
+          limit = 'down';
+        } else if (rv.crash) {
           mu = 0;
           muQueue = 0;
           limit = 'heap';
@@ -624,7 +637,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           queues = (1 + R) * shards;
           cv = ondisk ? 1.2 : 0.8; // disk reads and the odd slow plan make databases spiky
           tighten((shards * perNode) / Math.max(primaryLoad, replicaLoad), ondisk ? 'disk' : 'cpu');
-          const maxConn = n(d, 'maxConnections', 100) * shards * (1 + R);
+          const maxConn = n(d, 'maxConnections', 100) * shards * (1 + R * rr); // replicas only serve reads
           tighten((maxConn * 1000) / (n(d, 'latencyMs', 1) + sMs), 'max-connections');
           st.cpu = Math.min((lamIn * sMs * primaryLoad) / 1000, n(d, 'vCPU', 1) * shards) + (R ? (lamIn * sMs * replicaLoad * R) / 1000 : 0);
           st.cpuCap = servers * queues;
@@ -690,7 +703,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         ...(pool ? [{ c: pool.c, rho: pool.rho, wait: pool.waitMs }] : []),
         ...(conn ? [{ c: conn.c, rho: conn.rho, wait: conn.waitMs }] : []),
       ]);
-      workShape.set(id, { sMs, cv });
+      workShape.set(id, { sMs, cv, poolMs: pool?.svcMs ?? 0 });
       ownMs.set(id, baseMs + sMs + wait + stall + coldMs + (pool ? pool.svcMs + pool.waitMs : 0) + (conn?.waitMs ?? 0));
       if (last) {
         st.notes = notes;
@@ -726,7 +739,8 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
       }
 
       // send traffic on
-      const healthy = kids.filter((e) => !down.has(e.target) && S[e.target].limit !== 'memory' && S[e.target].limit !== 'heap');
+      // load balancers skip targets with nothing ready (k8s drops unready endpoints)
+      const healthy = kids.filter((e) => !down.has(e.target) && S[e.target].limit !== 'memory' && S[e.target].limit !== 'heap' && S[e.target].limit !== 'down');
       const split = (amount: number, list: SimEdge[], byCapacity: boolean) => {
         const w = list.map((e) => (byCapacity ? Math.min(S[e.target].capacity, 1e12) : weight(e)));
         const sum = w.reduce((a, b) => a + b, 0);
@@ -799,7 +813,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
       // the work itself, once the request has its slot (queue waits come first). CPU work is far less
       // variable than an exponential: its spread is the runtime's (cv), so part of it is fixed.
       const shape = workShape.get(id);
-      const firm = shape ? Math.min(shape.sMs * Math.max(0, 1 - shape.cv), Math.max(0, own - base - queuedMs)) : 0;
+      const firm = shape ? Math.min(shape.sMs * Math.max(0, 1 - shape.cv) + shape.poolMs * 0.8, Math.max(0, own - base - queuedMs)) : 0; // thread-pool work: cv 0.2
       const work = step(base + firm, Math.max(0, own - base - queuedMs - firm), ownOk);
       let me: Mix = instant;
       for (const q of qs) me = then(me, queued(q.c, q.rho, q.wait));
@@ -825,8 +839,8 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         // swing between "everyone times out" and "nobody does"; it only shows in the tracer's waterfalls.
         // `count` units in a row after `pre`: what they add up to, and how many calls get made. Unit i runs
         // only if the ones before it worked and the deadline has not passed, so the number made falls along
-        // the row: counted one by one for the first few, then in blocks of doubling length (the count at
-        // both ends of a block bounds everything inside it). When the whole row ends well, all of them.
+        // the row: counted one by one for the first few, then in blocks, halved wherever the count drops
+        // inside one (around the deadline). When the whole row ends well, all of them.
         const inRow = (pre: Mix, unit: Mix, count: number, each: (p: Mix) => number) => {
           const sum = repeat(unit, count);
           const first = each(pre);
@@ -843,17 +857,22 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
             if (s0 < 1e-9) return { sum, made };
             cur = then(cur, unit);
           }
+          // calls at..at+len-1, given the state before call `at` and its chance s0
+          const span = (from: Mix, s0: number, len: number): { made: number; end: Mix; s1: number } => {
+            const end = then(from, repeat(unit, len));
+            const s1 = each(end);
+            if (len === 1) return { made: s0, end, s1 };
+            if (Math.abs(s0 - s1) <= 0.02 || s0 < 1e-9) return { made: (len * (s0 + s1)) / 2, end, s1 };
+            const h = Math.floor(len / 2);
+            const a = span(from, s0, h);
+            const b = span(a.end, a.s1, len - h);
+            return { made: a.made + b.made, end: b.end, s1: b.s1 };
+          };
           s0 = each(cur);
-          let block = repeat(unit, 8);
-          while (at < whole && s0 >= 1e-9) {
-            const len = Math.min(at, whole - at);
-            const next = then(cur, len === at ? block : repeat(unit, len));
-            const s1 = each(next);
-            made += (len * (s0 + s1)) / 2;
-            cur = next;
-            at += len;
-            s0 = s1;
-            if (len === at / 2) block = then(block, block);
+          if (at < whole && s0 >= 1e-9) {
+            const rest = span(cur, s0, whole - at);
+            made += rest.made;
+            s0 = rest.s1;
           }
           return { sum, made: made + (count - whole) * s0 };
         };
@@ -862,6 +881,13 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           const one = retry(a, retries); // a retry starts after the failed attempt came back
           if (k <= 0) continue;
           const each = (p: Mix) => attempts(p, a, retries, T);
+          if (isPooledDb(e.target) && here > 0) {
+            // who gets as far as these queries, and how much of the deadline is gone by then
+            const pre = d.parallel ? work : then(work, deps);
+            const inTime = deadline(pre, T).filter((c) => c.ok);
+            const reach = inTime.reduce((t, c) => t + c.p, 0);
+            dbPrefix.set(`${id}>${e.target}`, { reach: Math.min(1, reach / here), spent: reach > 0 ? mean(inTime) : T });
+          }
           let made: number;
           if (!d.parallel) {
             const row = inRow(then(work, deps), one, k, each);
@@ -887,7 +913,15 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           for (const eid of ids) {
             const now = (perServed * calls(byEdge.get(eid)!)) / k;
             const prev = attemptsOf.get(eid);
-            attemptsOf.set(eid, it < 3 || prev === undefined ? now : 0.5 * (prev + now)); // damped like the latency
+            // calls made and the latency they cause feed each other (a saturated callee makes callers time out
+            // and skip later calls, which unloads it): halve the step each time the count turns back, so a
+            // swing settles where the two balance
+            const delta = prev === undefined ? 0 : now - prev;
+            const swing = attemptsSwing.get(eid) ?? { step: 0.5, last: 0 };
+            if (it >= 3 && delta * swing.last < 0) swing.step = Math.max(0.03, swing.step / 2);
+            swing.last = delta;
+            attemptsSwing.set(eid, swing);
+            attemptsOf.set(eid, prev === undefined || it < 3 ? now : prev + swing.step * delta);
           }
         }
         // what a request holds a slot for: its calls, but never past the timeout (the caller gave up). A dead
@@ -933,7 +967,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
   for (const x of g.nodes) {
     const st = S[x.id];
     const r = role(x.id);
-    st.mood = down.has(x.id) || st.limit === 'memory' || st.limit === 'heap' ? 'dead' : st.in <= 0 ? 'idle' : st.util < 0.6 ? 'chill' : st.util < 0.85 ? 'busy' : st.util <= 1.0001 ? 'sweaty' : 'fire';
+    st.mood = down.has(x.id) || st.limit === 'memory' || st.limit === 'heap' || st.limit === 'down' ? 'dead' : st.in <= 0 ? 'idle' : st.util < 0.6 ? 'chill' : st.util < 0.85 ? 'busy' : st.util <= 1.0001 ? 'sweaty' : 'fire';
     if (r === 'source') st.mood = st.in > 0 ? (st.success > 0.99 ? 'chill' : st.success > 0.9 ? 'sweaty' : 'fire') : 'idle';
     if (inCycle.includes(x.id)) st.notes.push('Part of a loop: traffic on the edge that closes the loop is ignored.');
     if (r === 'queue' && (st.lag ?? 0) > 0.5) st.notes.push(`Consumers are too slow: backlog grows ${fmt(st.lag!)} msg/s.`);
