@@ -186,11 +186,13 @@ export function cacheAside(g: Graph): Graph {
   const role = (id: string) => KIND[byId.get(id)?.data.kind ?? '']?.role;
   const extra = new Map<string, SimEdge[]>(); // after this lookup wire: the fetches on a miss
   const gone = new Set<string>();
+  let room = 2000; // wires added in all (a shared design has at most 2000): past that, a cache keeps its own wires
   for (const c of g.nodes) {
     if (role(c.id) !== 'cache') continue;
     const ins = g.edges.filter((e) => e.target === c.id);
     const outs = g.edges.filter((e) => e.source === c.id && byId.has(e.target) && role(e.target) !== 'group');
-    if (!ins.length || !outs.length || ins.some((e) => role(e.source) !== 'service')) continue;
+    if (!ins.length || !outs.length || ins.some((e) => role(e.source) !== 'service') || ins.length * outs.length > room) continue;
+    room -= ins.length * outs.length;
     const miss = 1 - n(c.data, 'hitRate');
     const wsum = outs.reduce((a, e) => a + Math.max(0, e.data?.weight ?? 1), 0) || 1;
     for (const o of outs) gone.add(o.id);

@@ -506,3 +506,16 @@ test('the AI template: cache hits never reach the LLM', () => {
   assert.ok(Math.abs(llm(0.45) - 80 * 0.55) < 1, 'only misses become jobs');
   assert.ok(llm(1) < 0.5);
 });
+
+test('cache-aside rewiring stays bounded for a huge shared design', () => {
+  const spec: [string, string, Record<string, Value>?][] = [['u', 'users', { rps: 10 }], ['c', 'redis']];
+  const links: [string, string, number?][] = [];
+  for (let i = 0; i < 300; i++) {
+    spec.push([`s${i}`, 'go'], [`d${i}`, 'postgres']);
+    links.push(['u', `s${i}`], [`s${i}`, 'c'], ['c', `d${i}`]);
+  }
+  const g = graph(spec, links);
+  const t0 = performance.now();
+  simulate(g);
+  assert.ok(performance.now() - t0 < 5000);
+});
