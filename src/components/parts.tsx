@@ -20,6 +20,8 @@ export const LIMIT_LABEL: Record<string, string> = {
   quota: 'service quota',
   'rate-limit': 'rate limit',
   memory: 'memory (OOMKilled)',
+  heap: 'heap limit (language OOM)',
+  threadpool: 'libuv thread pool',
   disk: 'disk (data > RAM)',
   down: 'it is down',
   none: 'nothing',

@@ -13,21 +13,28 @@
 - scale ไป 50 pod แล้ว database เริ่มปฏิเสธ connection เพราะอะไร
 - ใช้ Postgres หรือ MongoDB ดี เพิ่ม read replica หรือเพิ่ม RAM คุ้มกว่ากัน
 - จะ deploy แบบ rolling, blue-green หรือ canary แล้วถ้าเวอร์ชันใหม่พังจะเกิดอะไรขึ้น
+- latency เฉลี่ย 20 ms แต่ทำไม p99 ถึง 400 ms
+- pod JVM ให้ RAM ไป 1 GiB ทำไมข้อมูลแค่ 300 MiB ก็ตายด้วย `OutOfMemoryError`
 
 ![หน้าจอ infra-toybox](docs/screenshot.png)
 
 ## ทำอะไรได้บ้าง
 
-- มีของให้หยิบราว 45 ชิ้น ตั้งแต่ client, CDN, WAF, API gateway, Nginx, HAProxy, Envoy, Traefik, Ingress ไปจนถึง service 14 runtime (Go, Rust, NestJS, Express, Bun/Elysia, Spring Boot, .NET, FastAPI, Django, Laravel, Rails, Next.js SSR) รวมทั้ง Postgres, MySQL, MongoDB, Cassandra, DynamoDB, Elasticsearch, Redis, Memcached, Kafka, RabbitMQ, SQS, NATS และ API ภายนอก
+- มีของให้หยิบราว 45 ชิ้น ตั้งแต่ client, CDN, WAF, API gateway, Nginx, HAProxy, Envoy, Traefik, Ingress ไปจนถึง service 15 runtime (Go, Rust, NestJS, Express, Bun/Elysia, Spring Boot ทั้งแบบ Tomcat และ virtual threads, .NET, FastAPI, Django, Laravel แบบ php-fpm และ Octane, Rails, Next.js SSR) รวมทั้ง Postgres, MySQL, MongoDB, Cassandra, DynamoDB, Elasticsearch, Redis, Memcached, Kafka, RabbitMQ, SQS, NATS และ API ภายนอก
 - เอา service ไปวางใน Docker host หรือ K8s node ได้ ของที่อยู่เครื่องเดียวกันจะแย่ง CPU กับ RAM กันจริง และกล่องจะบอกว่าเครื่องเริ่มไม่พอเมื่อไหร่
 - ทุกชิ้นบอก load, latency และอารมณ์ (😊 → 🥵 → 🔥 → 💀) พร้อมบอกว่าอะไรเป็นตัวจำกัด เช่น CPU, thread, DB pool, `max_connections`, memory หรือ rate limit
+- ดูไส้ในของแต่ละ runtime ได้ ทุก service บอกว่าใช้ GC ตัวไหน ตั้งขนาดไว้เท่าไหร่ heap ที่ใช้จริงเทียบกับเพดาน GC กิน CPU ไปกี่เปอร์เซ็นต์ หยุดโลกบ่อยแค่ไหนนานเท่าไหร่ มี thread วิ่งพร้อมกันกี่ตัวเทียบกับ CPU limit โดน CFS throttle กี่เปอร์เซ็นต์ และ pod ใหม่ยัง JIT warm-up ไม่เสร็จกี่ตัว ปุ่มปรับก็เป็นของจริง เช่น `GOGC`, `GOMEMLIMIT`, `-XX:MaxRAMPercentage`, เลือก GC ของ JVM (G1, ZGC, Parallel หรือปล่อยให้ JVM เลือกเอง), `--max-old-space-size`, `UV_THREADPOOL_SIZE`, `.Result`/`.Wait()` ใน .NET และ `synchronized` ครอบ I/O กับ virtual threads
+![template Runtime traps: libuv pool ทำให้ login ที่ใช้ bcrypt รับได้แค่ 31 rps ทั้งที่มี 8 vCPU และ request ที่ p99 เสียเวลาส่วนใหญ่ไปกับ SerialGC pause](docs/runtime-traps.png)
+
+- ดู tail latency ไม่ใช่แค่ค่าเฉลี่ย ระบบจะจำลอง request ทีละตัวหลายพันตัว แต่ละตัวสุ่มเวลาทำงาน เวลารอคิว GC pause การโดน throttle retry และ timeout ของตัวเอง ออกมาเป็น p50/p90/p99/p99.9, histogram และ waterfall ของ request ปกติ, request ที่ p99 และตัวที่ช้าที่สุด ว่าเวลาหายไปตรงไหน
+- วางของไว้คนละ availability zone หรือคนละ region ได้ เรียกข้าม AZ จะช้าขึ้นราว 1 ms ต่อรอบ ข้าม region จะเสีย RTT ของ region นั้น
 - ปุ่ม "How much can it take?" จะเร่ง traffic ขึ้นไปเรื่อยๆ จน error เพิ่มเกิน 1% หรือ latency เกิน 1 วินาที (หรือช้าลงเท่าตัว ถ้าระบบช้าอยู่แล้วตั้งแต่ไม่มีโหลด เช่นเรียก LLM) แล้วบอกว่ารับได้กี่ rps ควรวางแผนไว้ที่เท่าไหร่ มี request ค้างอยู่พร้อมกันกี่ตัว และอะไรพังก่อน ใต้ผลลัพธ์จะลองอัพสเปคส่วนที่ตันอยู่ให้ดู (เพิ่ม pod, เพิ่ม vCPU, เพิ่ม read replica, ขยาย pool) ว่าอันไหนช่วยได้จริง ได้เพิ่มเป็นกี่ rps แล้วอะไรจะพังต่อ กด Apply ได้เลย
-- แปะโค้ด handler ลงไปได้ (TS/JS, Go, Python, Java, PHP, Ruby, C#, Rust) ระบบจะนับจำนวน query, cache, HTTP call จับ N+1, bcrypt ที่บล็อก event loop, sync I/O, regex ที่เสี่ยง ReDoS แล้วเอาตัวเลขไปใส่ให้ service นั้นเลย
+- แปะโค้ด handler ลงไปได้ (TS/JS, Go, Python, Java, PHP, Ruby, C#, Rust) ระบบจะนับจำนวน query, cache, HTTP call จับ N+1, bcrypt (พร้อมค่า cost), การรอ Task แบบ blocking ใน C#, `synchronized` ครอบ I/O ใน Java, sync I/O, regex ที่เสี่ยง ReDoS แล้วเอาตัวเลขไปใส่ให้ service นั้นเลย
 - ลองทำลายระบบเล่นได้ ฆ่า pod, ฆ่า node, ฆ่าทั้ง zone, ปล่อย traffic spike หรือ flash sale, เปิด retry ให้เกิด retry storm, เปิด HPA แล้วดู pod ใหม่ค่อยๆ ขึ้น
 - จำลองการ deploy เวอร์ชันใหม่ได้ 4 แบบ จะให้เวอร์ชันใหม่มีบั๊กด้วยก็ได้ จะเห็น downtime, capacity ที่หายไประหว่าง rollout และ canary ที่ rollback ให้เอง
 - แชร์ดีไซน์เป็นลิงก์ได้ (ต้องมี Postgres) หรือ export/import เป็น JSON งานจะ autosave ไว้ใน browser
 
-มี template ให้เริ่ม 10 แบบ เช่น monolith บน Docker, microservices บน Kubernetes, NestJS เทียบ Go, event-driven ด้วย Kafka, แอป LLM, zone ล่ม, retry storm และ N+1
+มี template ให้เริ่ม 12 แบบ เช่น monolith บน Docker, microservices บน Kubernetes, NestJS เทียบ Go, event-driven ด้วย Kafka, แอป LLM, zone ล่ม, retry storm, N+1, กับดักของ runtime 4 แบบวางเทียบกัน และ tail latency ของ search ที่ยิงไป 30 shard
 
 ## เริ่มใช้
 
@@ -103,6 +110,12 @@ pool ของ database ตั้งไว้เล็ก (`DATABASE_POOL_MAX` �
 เป็นโมเดลการไหลแบบ steady state ไม่ใช่ load test จริง traffic ไหลไปตามสาย ส่วน latency กับความสำเร็จไหลย้อนกลับ (คนเรียกต้องรอคนถูกเรียก) สองอย่างนี้ส่งผลต่อกัน เช่น database ช้าทำให้ thread กับ connection ฝั่งต้นทางถูกถือไว้นานขึ้น engine จึงคำนวณวนซ้ำจนนิ่ง
 
 capacity ของ service คือค่าที่น้อยที่สุดของ CPU (Node, Python, Ruby, PHP ใช้ได้ 1 core ต่อ process), จำนวน thread หารด้วยเวลาที่แต่ละ request ถือไว้ (Little's law), DB pool และ memory ส่วนเวลาที่รอในคิวใช้สูตรประมาณของ Sakasegawa (M/M/c)
+
+แต่ละ runtime มีอัตราการจอง memory ต่อ request, heap ที่มีชีวิตอยู่, native memory และโมเดล GC ของตัวเอง เช่น Go ปล่อย heap โตถึง live × (1 + GOGC/100) ก่อนเก็บรอบใหม่, JVM ใช้ heap แค่ 25% ของ container ถ้าไม่ตั้ง `MaxRAMPercentage` และถ้ามีไม่ถึง 2 CPU หรือ 1792 MiB จะเลือก SerialGC เอง, Node 24 ให้ old space ครึ่งหนึ่งของ container กับทุก worker process, .NET ใช้ Server GC กับ DATAS และเพดาน heap 75% ส่วน CPU limit คิดแบบที่ CFS ทำจริง คือ quota ต่อรอบ 100 ms รอบไหนอยากใช้ CPU เกิน quota (ซึ่งเกิดได้เมื่อมี thread วิ่งพร้อมกันมากกว่า limit) ก็โดนหยุดรอรอบถัดไป ทั้ง request ที่มาเป็นก้อนและรอบ GC มีผล pod ใหม่ของ JVM, .NET และ JS จะช้ากว่าปกติช่วงแรก (JIT warm-up) blue-green ที่สลับทีเดียวหรือ HPA ที่เพิ่ม pod จึงไปตกที่ pod เย็นๆ
+
+ค่าสัมประสิทธิ์มาจากเอกสารและ source ของแต่ละ runtime (Go GC guide, HotSpot ergonomics, การตั้งขนาด heap ของ V8, การตั้งค่า GC ของ .NET, threshold ของ gc ใน CPython, เอกสาร CFS bandwidth ของ kernel) กับการวัดในเครื่องอีกนิดหน่อย ใช้เป็นจุดเริ่มต้น แล้ว profile service ของตัวเองจริงๆ
+
+ตัวเลข latency เฉลี่ยมาจากโมเดลการไหล ส่วน percentile มาจากการจำลอง request ทีละตัวผ่านกราฟ (เวลาทำงานแบบ lognormal ตาม runtime, เวลารอคิว M/M/c ที่บาง request เท่านั้นต้องจ่าย, GC pause, throttle, pod ที่ยังเย็น, retry, timeout) call แบบขนานต้องรอตัวที่ช้าที่สุด หน้าเว็บที่ยิงไป 30 shard จึงมี median ใกล้กับ p99 ของ shard เดียว ผลสุ่มใช้ seed คงที่ ดีไซน์เดิมได้ percentile เดิม
 
 ค่าตั้งต้นเป็นค่าประมาณแบบระวังไว้ก่อนสำหรับ JSON endpoint เล็กๆ บน cloud vCPU ไม่ใช่ตัวเลข benchmark ให้ใช้ผลลัพธ์เพื่อดูว่า "อะไรพังก่อน และพังราวๆ ตอนไหน" แล้วค่อยปรับตัวเลขให้ตรงกับที่วัดได้จริง ทุกช่องแก้ได้
 

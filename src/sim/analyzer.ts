@@ -7,6 +7,9 @@ export type CodeAnalysis = {
   httpCalls: number;
   publishes: number;
   waitMs: number;
+  cryptoMs: number;       // password hashing: native code, on a thread pool in Node/Bun
+  syncOverAsync: boolean; // C# .Result / .Wait() on a Task
+  pinned: boolean;        // Java synchronized around blocking I/O (pins virtual threads before JDK 24)
   findings: Finding[];
 };
 
@@ -94,12 +97,12 @@ function sourceLines(lines: string[]): SourceLine[] {
 
 function detectLanguage(text: string): Language {
   if (/<\?php|\$\w+\s*->|\b(?:DB|Redis|Http)::/.test(text)) return 'php';
-  if (/\[\s*Http(?:Get|Post|Put|Delete|Patch)\b|\b(?:public\s+)?async\s+(?:Task|ValueTask)\b|\busing\s+System\b|\bnamespace\s+[\w.]+\s*[;{]/.test(text)) return 'csharp';
+  if (/\[\s*Http(?:Get|Post|Put|Delete|Patch)\b|\b(?:public\s+)?async\s+(?:Task|ValueTask)\b|\busing\s+System\b|\bnamespace\s+[\w.]+\s*[;{]|\bI?ActionResult\b|\bTask<\w/.test(text)) return 'csharp';
   if (/\bfn\s+\w+\s*\(|\blet\s+mut\b|\.await\b|\b(?:sqlx|reqwest|tokio)::/.test(text)) return 'rust';
   if (/\bActiveRecord\b|\.(?:each|map)\s+do\b/.test(text) || (/\bdef\b/.test(text) && /(?:^|;)\s*end\b/m.test(text))) return 'ruby';
   if (/\bdef\s+\w+\s*\(|\bself\.|\bfrom\s+[\w.]+\s+import\b|\bFastAPI\b/.test(text)) return 'python';
   if (/\bfunc\b\s*(?:\(|\w)|:=|\bpackage\s+main\b|\btime\.Sleep\s*\(|\bdb\.Query(?:Row)?\s*\(/.test(text)) return 'go';
-  if (/@(?:Get|Post|Put|Delete|Request|Patch)Mapping\b|\bpublic\s+class\b|\b(?:RestTemplate|JdbcTemplate|JpaRepository)\b|\bThread\.sleep\s*\(/.test(text)) return 'java';
+  if (/@(?:Get|Post|Put|Delete|Request|Patch)Mapping\b|\bpublic\s+class\b|\b(?:RestTemplate|JdbcTemplate|JpaRepository)\b|\bThread\.sleep\s*\(|\bsynchronized\b|\bjdbcTemplate\./.test(text)) return 'java';
   if (/\b\w+::(?:where|find|all|create)\s*\(|\$\w+\s*->/.test(text)) return 'php';
   if (/\b(?:async|await|const|let|var|function)\b|=>|@(?:Get|Post|Put|Delete|Controller)\b|\b(?:require|fetch|setTimeout|readFileSync|execSync)\s*\(|\b(?:prisma\.|axios\.|fs\.\w+Sync\s*\()/.test(text)) return 'ts';
   return 'unknown';
@@ -233,14 +236,17 @@ const kindNames: Record<CallKind, string> = {
   dbCalls: 'DB', cacheCalls: 'cache', httpCalls: 'HTTP', publishes: 'publish',
 };
 
-type Frame = { close: string; loop: boolean; forLoop: boolean; header?: PendingLoop; db?: boolean };
+type Frame = { close: string; loop: boolean; forLoop: boolean; header?: PendingLoop; db?: boolean; sync?: boolean };
 type PendingLoop = { line: number; forLoop: boolean; stage: 'header' | 'brace' | 'body' | 'iterator'; depth: number };
 
 export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAnalysis {
   const rawLines = (typeof code === 'string' ? code : '').split(/\r\n?|\n/);
   const lines = sourceLines(rawLines);
   const language = detectLanguage(lines.map(line => line.text).join('\n'));
-  const result: CodeAnalysis = { language, cpuMs: 0, dbCalls: 0, cacheCalls: 0, httpCalls: 0, publishes: 0, waitMs: 0, findings: [] };
+  const result: CodeAnalysis = { language, cpuMs: 0, dbCalls: 0, cacheCalls: 0, httpCalls: 0, publishes: 0, waitMs: 0, cryptoMs: 0, syncOverAsync: false, pinned: false, findings: [] };
+  let synchronizedLine = 0; // first blocking call inside a synchronized block or method
+  let syncPending = 0;       // saw `synchronized`, its { has not opened yet
+  let syncDepth = 0;
   const findings = new Set<string>();
   const add = (level: Finding['level'], message: string, line?: number) => {
     const key = `${level}:${line ?? ''}:${message}`;
@@ -272,6 +278,7 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
   };
   const countCall = (kind: CallKind, line: number, awaited: boolean) => {
     result[kind] += loopDepth > 0 ? multiplier : 1;
+    if (syncDepth > 0 && (kind === 'dbCalls' || kind === 'httpCalls')) synchronizedLine ||= line;
     if (loopDepth > 0) {
       add('bad', `N+1: ${kindNames[kind]} call inside a loop (line ${line}) ~x${multiplier} per request; batch it (IN (...)/findMany/Promise.all/DataLoader)`, line);
       if (language === 'ts' && forDepth > 0 && awaited) add('info', 'sequential awaits; Promise.all would cut latency', line);
@@ -284,9 +291,26 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
     if (rawLines[index].trim()) cpu += 0.02;
     const passwords = countMatches(passwordWork, text);
     if (passwords) {
-      cpu += passwords * 60;
-      add('warn', language === 'ts' ? 'Password hashing is CPU-intensive and blocks the event loop unless using the async API in a worker pool' : 'Password hashing is CPU-intensive', line);
+      // bcrypt doubles its work per cost step: cost 10 ≈ 65 ms of CPU, 12 ≈ 260 ms
+      const cost = Number(/\b(?:cost|rounds|log_rounds|workFactor)\s*[:=]\s*(\d{1,2})\b|[(,]\s*(\d{1,2})\s*\)/.exec(rawLines[index])?.slice(1).find(Boolean) ?? 10);
+      const ms = /bcrypt/i.test(text) && cost >= 4 && cost <= 20 ? Math.round(65 * 2 ** (cost - 10)) : 65;
+      const times = passwords * (loopDepth > 0 ? multiplier : 1);
+      if (language === 'ts' && /bcryptjs|Sync\s*\(/.test(text)) {
+        // runs on the event loop itself: JS cost (bcryptjs is ~3x slower than native), divided back by the runtime factor the engine applies
+        cpu += (times * ms * (/bcryptjs/.test(text) ? 3 : 1)) / 2;
+        add('bad', `Password hashing ≈ ${ms} ms on the event loop (bcryptjs / *Sync): nothing else runs meanwhile. Use native async bcrypt`, line);
+      } else {
+        result.cryptoMs += times * ms;
+        add('warn', language === 'ts'
+          ? `Password hashing ≈ ${ms} ms of CPU on the libuv pool (UV_THREADPOOL_SIZE, 4 per process)`
+          : `Password hashing ≈ ${ms} ms of CPU per call`, line);
+      }
     }
+    if (language === 'csharp' && /\.Result\b|\.Wait\(\s*\)|GetAwaiter\(\)\.GetResult\(\)/.test(text)) {
+      result.syncOverAsync = true;
+      add('bad', 'Blocking on a Task (.Result / .Wait()) holds a thread-pool thread: under a spike the pool starves and grows only a few threads per second', line);
+    }
+    if (language === 'java' && /\bsynchronized\b/.test(text)) syncPending = line;
     cpu += countMatches(jsonWork, text) * 0.05;
     cpu += countMatches(hashWork, text) * 0.01;
     const regexes = countMatches(regexWork, text);
@@ -385,7 +409,11 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
       if (char === '(' || char === '{' || char === '[') {
         const header = pending?.stage === 'header' && char === '(' && frames.length === pending.depth ? pending : undefined;
         const body = pending && frames.length === pending.depth && ((pending.stage === 'iterator' && (char === '{' || char === '(')) || ((pending.stage === 'brace' || pending.stage === 'body') && char === '{'));
-        const frame: Frame = { close: char === '(' ? ')' : char === '{' ? '}' : ']', loop: Boolean(body), forLoop: Boolean(body && pending?.forLoop), header, db: operation?.kind === 'dbCalls' };
+        const frame: Frame = { close: char === '(' ? ')' : char === '{' ? '}' : ']', loop: Boolean(body), forLoop: Boolean(body && pending?.forLoop), header, db: operation?.kind === 'dbCalls', sync: char === '{' && syncPending > 0 };
+        if (frame.sync) {
+          syncPending = 0;
+          syncDepth++;
+        }
         if (body && pending) {
           enterLoop(pending.line, pending.forLoop);
           pending = undefined;
@@ -399,6 +427,7 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
           frames.pop();
           if (frame.loop) leaveLoop(frame.forLoop);
           if (frame.db) dbDepth--;
+          if (frame.sync) syncDepth--;
           if (frame.header) pending = { ...frame.header, stage: 'body', depth: frames.length };
         }
       } else if (char === ';') {
@@ -415,6 +444,10 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
     while (singleLoops.length) leaveLoop(singleLoops.pop()!.forLoop);
   }
 
+  if (synchronizedLine) {
+    result.pinned = true;
+    add('warn', 'synchronized around blocking I/O pins virtual threads to their carrier on JDK 21–23 (fixed in JDK 24, JEP 491); use ReentrantLock', synchronizedLine);
+  }
   if (!result.dbCalls && !result.cacheCalls && !result.httpCalls) add('info', 'pure CPU handler');
   const speed = Number.isFinite(cpuSpeed) ? cpuSpeed : 1;
   result.cpuMs = Math.max(0.05, Number((cpu * speed).toFixed(2)));

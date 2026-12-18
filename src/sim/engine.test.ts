@@ -152,8 +152,8 @@ test('upgrade ideas: NestJS on one worker needs pods or vCPU+workers, not vCPU a
 test('upgrade ideas look behind a dry pool at the busy database', () => {
   const g = graph([['u', 'users', { rps: 300 }], ['app', 'spring'], ['db', 'postgres', { queryMs: 0.2 }]], [['u', 'app'], ['app', 'db', 21]]);
   const max = findMax(g)!;
-  assert.equal(max.breaksAt?.limit, 'db-pool');
-  const ideas = upgradeIdeas(g, {}, max);
+  assert.equal(simulate(g, { scale: max.saturationRps / max.base }).nodes.app.limit, 'db-pool'); // the pool runs dry...
+  const ideas = upgradeIdeas(g, {}, max); // ...but the fix is the database behind it
   assert.equal(ideas[0]?.id, 'db', JSON.stringify(ideas));
 });
 

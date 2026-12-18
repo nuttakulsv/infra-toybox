@@ -16,7 +16,7 @@ function assertFiniteStats(graph: Graph, result: SimResult) {
 }
 
 test('template IDs are unique', () => {
-  assert.equal(TEMPLATES.length, 10);
+  assert.equal(TEMPLATES.length, 12);
   assert.equal(new Set(TEMPLATES.map((template) => template.id)).size, TEMPLATES.length);
 });
 

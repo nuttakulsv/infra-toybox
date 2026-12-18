@@ -14,10 +14,16 @@ export type Runtime = {
   allCores: boolean;     // false = one core per process (Node, Python, Ruby, PHP)
   workers: number;       // default processes per container
   threads: number;       // default slots per worker for threads/sync models (0 = no slot limit)
-  baseMemMB: number;     // per worker
-  memPerInflightKB: number;
+  memPerInflightKB: number; // memory a request keeps alive while it waits
   cpuCost: number;       // business logic cost vs Go = 1
   startupSec: number;    // time until a new pod passes readiness
+  gc: 'go' | 'jvm' | 'v8' | 'jsc' | 'dotnet' | 'cpython' | 'ruby' | 'php' | 'none';
+  allocKB: number;       // heap allocated per request (small JSON endpoint, 1-3 queries)
+  nativeMB: number;      // per process outside the managed heap: runtime, code, stacks, JIT
+  liveMB: number;        // live heap per process at idle (framework, metadata)
+  warmSec: number;       // JIT warm-up: seconds to recover 95% of the cold deficit
+  coldFactor: number;    // share of steady throughput right after start
+  cv: number;            // service time variability (lognormal coefficient of variation)
 };
 
 // Lookup tables are null-prototype: user data indexes them, and 'constructor' or '__proto__'
@@ -26,23 +32,25 @@ const table = <T>(entries: Iterable<readonly [string, T]>): Record<string, T> =>
 
 export const RUNTIMES: Record<string, Runtime> = table(
   ([
-    ['go', 'Go (net/http, Gin)', 18000, 'goroutines', true, 1, 0, 25, 20, 1, 2],
-    ['rust', 'Rust (Axum)', 25000, 'async', true, 1, 0, 15, 12, 0.85, 1],
-    ['node-express', 'Node.js (Express)', 7500, 'event-loop', false, 1, 0, 65, 48, 2, 3],
-    ['nestjs', 'NestJS (Express)', 4500, 'event-loop', false, 1, 0, 110, 64, 2, 5],
-    ['nestjs-fastify', 'NestJS (Fastify)', 7000, 'event-loop', false, 1, 0, 105, 56, 2, 5],
-    ['bun-elysia', 'Bun + Elysia', 15000, 'event-loop', false, 1, 0, 50, 40, 1.8, 1],
-    ['spring', 'Spring Boot (Tomcat, 200 threads)', 8500, 'threads', true, 1, 200, 320, 80, 1.15, 25],
-    ['spring-vt', 'Spring Boot (virtual threads)', 8500, 'async', true, 1, 0, 320, 40, 1.15, 25],
-    ['dotnet', 'ASP.NET Core', 16000, 'async', true, 1, 0, 100, 32, 1.1, 4],
-    ['fastapi', 'Python FastAPI (uvicorn)', 3000, 'event-loop', false, 1, 0, 65, 64, 5, 4],
-    ['django', 'Python Django (gunicorn sync)', 1000, 'sync', false, 2, 1, 85, 160, 5, 6],
-    ['laravel', 'PHP Laravel (php-fpm)', 600, 'sync', false, 8, 1, 35, 128, 3, 3],
-    ['rails', 'Ruby on Rails (Puma)', 800, 'threads', false, 1, 5, 140, 160, 5, 10],
-    ['nextjs', 'Next.js SSR', 350, 'event-loop', false, 1, 0, 180, 384, 2, 6],
-  ] as const).map(([id, label, rpsPerCore, model, allCores, workers, threads, baseMemMB, memPerInflightKB, cpuCost, startupSec]) => [
+    // id, label, rpsPerCore, model, allCores, workers, threads, memPerInflightKB, cpuCost, startupSec, gc, allocKB, nativeMB, liveMB, warmSec, coldFactor, cv
+    ['go', 'Go (net/http, Gin)', 18000, 'goroutines', true, 1, 0, 20, 1, 2, 'go', 12, 20, 8, 0, 1, 0.34],
+    ['rust', 'Rust (Axum)', 25000, 'async', true, 1, 0, 12, 0.85, 1, 'none', 6, 12, 3, 0, 1, 0.32],
+    ['node-express', 'Node.js (Express)', 7500, 'event-loop', false, 1, 0, 48, 2, 3, 'v8', 40, 35, 20, 8, 0.65, 0.4],
+    ['nestjs', 'NestJS (Express)', 4500, 'event-loop', false, 1, 0, 64, 2, 5, 'v8', 90, 35, 40, 8, 0.65, 0.44],
+    ['nestjs-fastify', 'NestJS (Fastify)', 7000, 'event-loop', false, 1, 0, 56, 2, 5, 'v8', 50, 35, 35, 8, 0.65, 0.4],
+    ['bun-elysia', 'Bun + Elysia', 15000, 'event-loop', false, 1, 0, 40, 1.8, 1, 'jsc', 18, 35, 15, 5, 0.7, 0.36],
+    ['spring', 'Spring Boot (Tomcat, 200 threads)', 8500, 'threads', true, 1, 200, 80, 1.15, 25, 'jvm', 65, 120, 120, 60, 0.35, 0.38],
+    ['spring-vt', 'Spring Boot (virtual threads)', 8500, 'async', true, 1, 0, 40, 1.15, 25, 'jvm', 65, 120, 120, 60, 0.35, 0.38],
+    ['dotnet', 'ASP.NET Core', 16000, 'async', true, 1, 0, 32, 1.1, 4, 'dotnet', 28, 60, 40, 20, 0.6, 0.36],
+    ['fastapi', 'Python FastAPI (uvicorn)', 3000, 'event-loop', false, 1, 0, 64, 5, 4, 'cpython', 120, 30, 35, 1, 0.95, 0.42],
+    ['django', 'Python Django (gunicorn sync)', 1000, 'sync', false, 2, 1, 160, 5, 6, 'cpython', 250, 30, 55, 1, 0.95, 0.46],
+    ['laravel', 'PHP Laravel (php-fpm)', 350, 'sync', false, 8, 1, 128, 3, 3, 'php', 4096, 15, 0, 2, 0.4, 0.43],
+    ['laravel-octane', 'PHP Laravel Octane', 1200, 'sync', false, 4, 1, 128, 3, 4, 'php', 400, 15, 60, 2, 0.4, 0.39],
+    ['rails', 'Ruby on Rails (Puma, YJIT)', 800, 'threads', false, 1, 3, 160, 5, 10, 'ruby', 450, 109, 90, 30, 0.75, 0.48],
+    ['nextjs', 'Next.js SSR', 350, 'event-loop', false, 1, 0, 384, 2, 6, 'v8', 1500, 35, 120, 8, 0.65, 0.5],
+  ] as const).map(([id, label, rpsPerCore, model, allCores, workers, threads, memPerInflightKB, cpuCost, startupSec, gc, allocKB, nativeMB, liveMB, warmSec, coldFactor, cv]) => [
     id,
-    { id, label, rpsPerCore, model, allCores, workers, threads, baseMemMB, memPerInflightKB, cpuCost, startupSec },
+    { id, label, rpsPerCore, model, allCores, workers, threads, memPerInflightKB, cpuCost, startupSec, gc, allocKB, nativeMB, liveMB, warmSec, coldFactor, cv },
   ]),
 );
 
@@ -60,6 +68,7 @@ export type Field = {
 
 const threaded = (d: NodeData) => ['threads', 'sync'].includes(RUNTIMES[d.runtime as string]?.model);
 const perProcess = (d: NodeData) => !RUNTIMES[d.runtime as string]?.allCores;
+const gcIs = (...gc: Runtime['gc'][]) => (d: NodeData) => gc.includes(RUNTIMES[d.runtime as string]?.gc);
 
 export const FIELDS: Record<string, Field> = {
   rps: { label: 'Requests / sec', type: 'number', min: 0, step: 50, unit: 'rps' },
@@ -116,6 +125,39 @@ export const FIELDS: Record<string, Field> = {
   perInstance: { label: 'Throughput per broker', type: 'number', min: 1, step: 1000, unit: 'msg/s' },
   fanout: { label: 'Fan-out (pub/sub)', type: 'toggle', help: 'on: every consumer gets every message. off: consumers share the work' },
   errorRate: { label: 'Error rate', type: 'number', min: 0, max: 1, step: 0.01 },
+  // runtime internals
+  cryptoMs: { label: 'Hashing / crypto / zlib', type: 'number', min: 0, step: 5, unit: 'ms CPU', help: 'bcrypt cost 10 ≈ 65 ms, cost 12 ≈ 260 ms. Node and Bun run it on a small thread pool; Python async blocks the event loop; the rest use the request thread.' },
+  uvThreads: { label: 'UV_THREADPOOL_SIZE', type: 'number', min: 1, max: 1024, step: 1, help: 'libuv pool for bcrypt, crypto.pbkdf2, zlib, fs, dns.lookup. Default 4, per process.', show: (d) => gcIs('v8', 'jsc')(d) && Number(d.cryptoMs) > 0 },
+  allocKB: { label: 'Allocations per request', type: 'number', min: 0, step: 10, unit: 'KiB', help: '0 = typical for this runtime. ORMs and big JSON allocate more; this drives GC.', show: gcIs('go', 'jvm', 'v8', 'jsc', 'dotnet', 'cpython', 'ruby') },
+  cacheMB: { label: 'In-memory data', type: 'number', min: 0, step: 50, unit: 'MiB', help: 'local caches, sessions, loaded models: live heap that never goes away (per process)' },
+  gogc: { label: 'GOGC', type: 'number', min: 10, max: 2000, step: 10, help: 'heap grows to live × (1 + GOGC/100) before the next GC. Higher = less GC CPU, more memory.', show: gcIs('go') },
+  goMemLimit: { label: 'GOMEMLIMIT (85% of limit)', type: 'toggle', help: 'soft memory limit: GC runs harder near it instead of getting OOMKilled', show: gcIs('go') },
+  heapPct: { label: 'Max heap', type: 'number', min: 0, max: 100, step: 5, unit: '% of RAM', help: '0 = default. JVM -XX:MaxRAMPercentage (25%), .NET GCHeapHardLimitPercent (75%).', show: gcIs('jvm', 'dotnet') },
+  jvmGc: {
+    label: 'Garbage collector',
+    type: 'select',
+    options: [
+      { value: 'auto', label: 'JVM default (Serial if <2 CPU or <1792 MiB, else G1)' },
+      { value: 'g1', label: 'G1' },
+      { value: 'zgc', label: 'Generational ZGC' },
+      { value: 'parallel', label: 'Parallel' },
+    ],
+    show: gcIs('jvm'),
+  },
+  oldSpaceMB: { label: '--max-old-space-size', type: 'number', min: 0, max: 65536, step: 64, unit: 'MiB', help: '0 = auto: half the container memory, for every worker process', show: gcIs('v8') },
+  cpuAware: { label: 'Runtime sees the CPU limit', type: 'toggle', help: 'off: thread count follows the host cores (Go < 1.25 without automaxprocs, old JVMs, hard-coded pools) → CFS throttling', show: (d) => RUNTIMES[d.runtime as string]?.allCores },
+  syncOverAsync: { label: 'Blocks on async code (.Result / .Wait())', type: 'toggle', help: 'each blocked request holds a thread-pool thread; the pool starts at one thread per core and grows a few threads per second', show: (d) => d.runtime === 'dotnet' },
+  pinned: { label: 'synchronized around blocking I/O (JDK 21–23)', type: 'toggle', help: 'pins the virtual thread to its carrier: only one carrier per core. JDK 24+ (JEP 491) fixed this.', show: (d) => d.runtime === 'spring-vt' },
+  scope: {
+    label: 'This box is',
+    type: 'select',
+    options: [
+      { value: 'az', label: 'An availability zone' },
+      { value: 'region', label: 'A region' },
+    ],
+    help: 'calls between parts in different AZs pay ~1 ms more per round trip; between regions, the region RTT',
+  },
+  rttMs: { label: 'RTT to other regions', type: 'number', min: 1, max: 400, step: 5, unit: 'ms', help: 'Singapore↔Tokyo ~70, Virginia↔Oregon ~65, Frankfurt↔Virginia ~90', show: (d) => d.scope === 'region' },
 };
 
 export type Kind = {
@@ -129,7 +171,7 @@ export type Kind = {
   defaults: Record<string, Value>;
 };
 
-const svcFields = ['runtime', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu'];
+const svcFields = ['runtime', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
 const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   runtime,
   replicas: 2,
@@ -147,6 +189,18 @@ const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   minReplicas: 2,
   maxReplicas: 10,
   targetCpu: 70,
+  cryptoMs: 0,
+  uvThreads: 4,
+  allocKB: 0,
+  cacheMB: 0,
+  gogc: 100,
+  goMemLimit: false,
+  heapPct: 0,
+  jvmGc: 'auto',
+  oldSpaceMB: 0,
+  cpuAware: true,
+  syncOverAsync: false,
+  pinned: false,
   ...extra,
 });
 const routerFields = ['instances', 'vCPU', 'rpsPerCore', 'latencyMs', 'algorithm', 'cacheHit', 'rateLimit'];
@@ -227,7 +281,7 @@ export const KINDS: Kind[] = [
   { id: 'k8s-node', label: 'K8s node', emoji: '🖥️', role: 'group', category: 'Infrastructure', blurb: 'A worker VM. Pods on it share its CPU and RAM.', fields: hostFields, defaults: { vCPU: 8, ramGB: 32, w: 380, h: 280 } },
   { id: 'namespace', label: 'Namespace', emoji: '📦', role: 'group', category: 'Infrastructure', blurb: 'Logical grouping inside a cluster.', fields: [], defaults: { w: 380, h: 260 } },
   { id: 'vpc', label: 'VPC / network', emoji: '🏝️', role: 'group', category: 'Infrastructure', blurb: 'Private network boundary.', fields: [], defaults: { w: 900, h: 520 } },
-  { id: 'zone', label: 'Region / AZ', emoji: '🗺️', role: 'group', category: 'Infrastructure', blurb: 'Kill it to rehearse a zone outage.', fields: [], defaults: { w: 600, h: 400 } },
+  { id: 'zone', label: 'Region / AZ', emoji: '🗺️', role: 'group', category: 'Infrastructure', blurb: 'Kill it to rehearse a zone outage.', fields: ['scope', 'rttMs'], defaults: { scope: 'az', rttMs: 70, w: 600, h: 400 } },
 ];
 
 export const KIND: Record<string, Kind> = table(KINDS.map((k) => [k.id, k] as const));

@@ -1,9 +1,9 @@
 'use client';
 
-import { useContext, useState } from 'react';
+import { Fragment, useContext, useState } from 'react';
 import { FIELDS, KIND, RUNTIMES, fmt, fmtMs, type NodeData, type Value } from '@/sim/catalog';
 import { analyzeCode, type CodeAnalysis } from '@/sim/analyzer';
-import type { Live, Strategy } from '@/sim/engine';
+import type { Live, NodeStats, Strategy } from '@/sim/engine';
 import { LIMIT_LABEL, MOOD_FACE, SimContext, type FlowEdge, type ToyNode } from './parts';
 
 type Props = {
@@ -96,6 +96,7 @@ function NodePanel({ node, edges, nodes, live, onNodeData, onEdgeData, onDeploy,
           )}
         </section>
       )}
+      {st?.runtime && st.in > 0 && <RuntimeCard st={st} />}
       {k.role === 'group' && res?.groups[node.id] && <GroupNotes id={node.id} nodes={nodes} />}
 
       <section className="card">
@@ -207,8 +208,18 @@ function CodePanel({ node, edges, nodes, onNodeData, onEdgeData }: { node: ToyNo
   const roleOf = (e: FlowEdge) => KIND[nodes.find((x) => x.id === e.target)?.data.kind ?? '']?.role;
   const apply = () => {
     if (!result) return;
-    onNodeData(node.id, { cpuMs: result.cpuMs, waitMs: result.waitMs });
+    const patch: Partial<NodeData> = { cpuMs: result.cpuMs, waitMs: result.waitMs, cryptoMs: result.cryptoMs };
     const done: string[] = [`CPU ${result.cpuMs} ms`];
+    if (result.cryptoMs) done.push(`hashing ${result.cryptoMs} ms`);
+    if (result.syncOverAsync && node.data.runtime === 'dotnet') {
+      patch.syncOverAsync = true;
+      done.push('blocks on async');
+    }
+    if (result.pinned && node.data.runtime === 'spring-vt') {
+      patch.pinned = true;
+      done.push('pinned virtual threads');
+    }
+    onNodeData(node.id, patch);
     const byRole: [string, number, string][] = [
       ['database', result.dbCalls, 'DB'],
       ['cache', result.cacheCalls, 'cache'],
@@ -283,4 +294,43 @@ function NumberField({ label, unit, help, value, min, max, step, onChange }: { l
       {help && <small>{help}</small>}
     </label>
   );
+}
+
+// what the language runtime is doing under this load
+function RuntimeCard({ st }: { st: NodeStats }) {
+  const rt = st.runtime!;
+  const limit = Number.isFinite(rt.heapLimitMB) ? rt.heapLimitMB : Math.max(rt.heapMB, st.memCap ?? rt.heapMB); // no heap limit: the container is the limit
+  const pct = (v: number) => `${Math.min(100, (v / Math.max(limit, 1e-9)) * 100)}%`;
+  const top = [...rt.pauses].sort((a, b) => b.perSec * b.ms - a.perSec * a.ms).slice(0, 3);
+  return (
+    <section className="card stats rt-card">
+      <h3>🧬 Runtime internals</h3>
+      <p className="muted small">{rt.gc}</p>
+      <div className="rt-heap" title={`live ${fmt(rt.liveMB)} MiB, heap ${fmt(rt.heapMB)} MiB, limit ${Number.isFinite(rt.heapLimitMB) ? fmt(rt.heapLimitMB) + ' MiB' : 'container'}`}>
+        <span className="rt-heap-total" style={{ width: pct(rt.heapMB) }} />
+        <span className="rt-heap-live" style={{ width: pct(rt.liveMB) }} />
+      </div>
+      <div className="rt-heap-legend small muted">
+        <span>live {fmt(rt.liveMB)} MiB</span>
+        <span>heap {fmt(rt.heapMB)}</span>
+        <span>{Number.isFinite(rt.heapLimitMB) ? `limit ${fmt(rt.heapLimitMB)}` : 'no heap limit'}</span>
+      </div>
+      <dl>
+        <dt>GC CPU</dt><dd className={rt.gcCpu > 0.15 ? 'bad' : rt.gcCpu > 0.05 ? 'warn' : ''}>{(rt.gcCpu * 100).toFixed(rt.gcCpu < 0.01 ? 2 : 1)}% of CPU <small>({(rt.gcOfLimit * 100).toFixed(1)}% of limit)</small></dd>
+        {top.map((p) => (
+          <Fragment key={p.label}><dt>{p.label}</dt><dd>{p.perSec >= 1 ? `${p.perSec.toFixed(1)}/s` : `every ${fmtSec(1 / p.perSec)}`} × {fmtMs(p.ms)}</dd></Fragment>
+        ))}
+        <dt>Runnable threads</dt><dd>{rt.threads}</dd>
+        <dt>CFS throttled</dt><dd className={rt.throttled > 0.1 ? 'bad' : rt.throttled > 0.01 ? 'warn' : ''}>{(rt.throttled * 100).toFixed(rt.throttled > 0 && rt.throttled < 0.01 ? 2 : 0)}% of periods</dd>
+        {rt.coldPods > 0 && <><dt>Warming up</dt><dd className="warn">{rt.coldPods} pod{rt.coldPods > 1 ? 's' : ''}, {Math.round(rt.warm * 100)}% capacity</dd></>}
+        {rt.poolThreads !== undefined && Number.isFinite(rt.poolThreads) && <><dt>Thread pool</dt><dd>{fmt(rt.poolThreads)} threads</dd></>}
+      </dl>
+    </section>
+  );
+}
+
+function fmtSec(s: number) {
+  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
+  if (s < 3600) return `${(s / 60).toFixed(0)} min`;
+  return `${(s / 3600).toFixed(0)} h`;
 }

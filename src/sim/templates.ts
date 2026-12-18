@@ -314,4 +314,51 @@ export const TEMPLATES: Template[] = [
       ],
     }),
   },
+  {
+    id: 'runtime-traps',
+    emoji: '🧬',
+    title: 'Runtime traps',
+    lesson: 'Four services, four runtime traps: libuv pool, JVM heap, GOMAXPROCS throttling, thread-pool starvation. Click each one and read 🧬 Runtime internals, then run a spike.',
+    build: () => ({
+      nodes: [
+        toy('logins', 'users', 0, 50, { rps: 24 }),
+        toy('browsers', 'users', 0, 210, { rps: 400 }),
+        toy('searchers', 'users', 0, 370, { rps: 3000 }),
+        toy('buyers', 'users', 0, 530, { rps: 400 }),
+        box('node-1', 'k8s-node', 300, 0, 420, 700, { vCPU: 64, ramGB: 256 }),
+        toy('login-api', 'nestjs', 60, 50, { vCPU: 8, workers: 1, cryptoMs: 260 }, 'node-1'),
+        toy('catalog-api', 'spring', 60, 210, { vCPU: 1, ramGB: 1, cacheMB: 90 }, 'node-1'),
+        toy('search-api', 'go', 60, 370, { vCPU: 2, cpuAware: false, cacheMB: 300, allocKB: 200 }, 'node-1'),
+        toy('orders-api', 'dotnet', 60, 530, { vCPU: 2, waitMs: 20, syncOverAsync: true }, 'node-1'),
+        toy('app-db', 'postgres', 900, 300, { vCPU: 8, ramGB: 32, maxConnections: 400 }),
+      ],
+      edges: [
+        edge('logins', 'login-api'),
+        edge('browsers', 'catalog-api'),
+        edge('searchers', 'search-api'),
+        edge('buyers', 'orders-api'),
+        edge('login-api', 'app-db'),
+        edge('catalog-api', 'app-db', 2),
+        edge('search-api', 'app-db', 1),
+        edge('orders-api', 'app-db', 3),
+      ],
+    }),
+  },
+  {
+    id: 'tail-at-scale',
+    emoji: '🎯',
+    title: 'Tail at scale',
+    lesson: 'Each shard is quick most of the time, but a page waits for the slowest of 30. Compare p50 and p99 in ⏱️ Latency, then drop the fan-out to 3.',
+    build: () => ({
+      nodes: [
+        toy('users', 'users', 0, 100, { rps: 300 }),
+        toy('search-api', 'go', 320, 100, { parallel: true, replicas: 3, dbPool: 64 }),
+        toy('shards', 'elasticsearch', 680, 100, { shards: 30, queryMs: 1, vCPU: 2 }),
+      ],
+      edges: [
+        edge('users', 'search-api'),
+        edge('search-api', 'shards', 30), // scatter-gather: one query per shard
+      ],
+    }),
+  },
 ];

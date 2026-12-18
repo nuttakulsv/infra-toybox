@@ -8,6 +8,8 @@ import { TEMPLATES } from '@/sim/templates';
 import { sanitizeDesign } from '@/sim/design';
 import { BoxNodeView, FlowEdgeView, LIMIT_LABEL, MOOD_FACE, SimContext, ToyNodeView, type FlowEdge, type ToyNode } from './parts';
 import Inspector from './Inspector';
+import { LatencyCard } from './TailPanel';
+import { traceTail } from '@/sim/tracer';
 
 const nodeTypes = { toy: ToyNodeView, box: BoxNodeView };
 const edgeTypes = { flow: FlowEdgeView };
@@ -258,6 +260,8 @@ function App() {
   // ---- editing ----
   const selNode = nodes.find((n) => n.selected);
   const selEdge = selNode ? undefined : edges.find((e) => e.selected);
+  // sampled requests for percentiles; only while the overview (where it shows) is open
+  const tail = useMemo(() => (res && !selNode && !selEdge ? traceTail(graph, res, { n: 2000 }) : null), [res, graph, selNode, selEdge]);
   const onNodeData = (id: string, patch: Partial<NodeData>) => rf.updateNodeData(id, patch);
   const onEdgeData = (id: string, patch: { calls?: number; weight?: number }) =>
     setEdges((es) => es.map((e) => (e.id === id ? { ...e, data: { calls: 1, weight: 1, ...e.data, ...patch } } : e)));
@@ -427,6 +431,7 @@ function App() {
               )}
             </section>
           )}
+          <LatencyCard tail={tail} onSelectNode={selectNode} />
           <section className="card">
             <h3>🔍 How much can it take?</h3>
             {maxInfo === undefined && <p className="muted">Press the button at the top: we push traffic up until something breaks.</p>}

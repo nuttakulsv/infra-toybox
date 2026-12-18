@@ -13,21 +13,28 @@ It answers the questions people usually guess at in design reviews:
 - We scaled to 50 pods and the database started refusing connections. Why?
 - Postgres or MongoDB? One more read replica, or more RAM?
 - Rolling update, blue-green or canary, and what happens if the new version is broken?
+- Our average latency is 20 ms. Why is p99 400 ms?
+- The JVM pod has 1 GiB. Why does it die with `OutOfMemoryError` at 300 MiB of data?
 
 ![infra-toybox: NestJS on fire next to a calm Go service, with the code analyzer catching an N+1 query](docs/screenshot.png)
 
 ## What you can do
 
-- Build from ~45 parts: clients, CDN, WAF, managed and self-hosted gateways (Kong, AWS-style), Nginx, HAProxy, Envoy, Traefik, Ingress, services in 14 runtimes (Go, Rust, NestJS, Express, Bun/Elysia, Spring Boot with Tomcat or virtual threads, .NET, FastAPI, Django, Laravel, Rails, Next.js SSR), Postgres, MySQL, MongoDB, Cassandra, DynamoDB, Elasticsearch, Redis, Memcached, Kafka, RabbitMQ, SQS, NATS, object storage and third-party APIs.
+- Build from ~45 parts: clients, CDN, WAF, managed and self-hosted gateways (Kong, AWS-style), Nginx, HAProxy, Envoy, Traefik, Ingress, services in 15 runtimes (Go, Rust, NestJS, Express, Bun/Elysia, Spring Boot with Tomcat or virtual threads, .NET, FastAPI, Django, Laravel on php-fpm or Octane, Rails, Next.js SSR), Postgres, MySQL, MongoDB, Cassandra, DynamoDB, Elasticsearch, Redis, Memcached, Kafka, RabbitMQ, SQS, NATS, object storage and third-party APIs.
 - Place things inside a Docker host, K8s node, namespace, VPC or zone. Containers on the same host share its CPU and RAM, and the host shows when it is oversubscribed.
 - Watch requests move along the wires. Every part shows load, latency and a mood (😊 → 🥵 → 🔥 → 💀), and tells you what limits it: CPU, request threads, DB pool, `max_connections`, memory, quota or rate limit.
+- Look inside each runtime. Every service shows its garbage collector and how it is sized, live heap against the heap limit, GC CPU, the pauses it causes, how many threads can run against the CPU limit, CFS throttling and JIT warm-up. The knobs are the real ones: `GOGC`, `GOMEMLIMIT`, `-XX:MaxRAMPercentage`, the JVM collector (G1, ZGC, Parallel, or whatever the JVM picks by itself), `--max-old-space-size`, `UV_THREADPOOL_SIZE`, `.Result`/`.Wait()` in .NET, `synchronized` around I/O with virtual threads.
+![Runtime traps template: the libuv pool caps a bcrypt login at 31 rps on 8 vCPU, and the p99 request spends most of its time in a SerialGC pause](docs/runtime-traps.png)
+
+- See the tail, not just the average. A few thousand simulated requests go through the design one by one, each drawing its own service time, queue wait, GC pause, throttling stall, retries and timeouts, so you get p50/p90/p99/p99.9, a latency histogram, and a waterfall of a typical, a p99 and the slowest request showing where its time went.
+- Put parts in availability zones or regions. Calls across AZs pay about a millisecond more per round trip, calls across regions pay the region RTT.
 - Ask "how much can it take?" It pushes traffic up until errors rise more than 1% or latency passes 1 s (or doubles, for systems that are slow even when idle, like LLM calls), then tells you the saturation point, a planning number (every part under 70%), how many requests are in flight, and what breaks first. Under that it tries a few upgrades on whatever is maxed out (more pods, more vCPU, a read replica, a bigger pool) and shows which ones actually raise the number and what breaks next. One click applies it.
-- Paste a handler in any common backend language. It counts queries, cache calls, HTTP calls and publishes, flags N+1 loops, bcrypt on the event loop, sync I/O, ReDoS-prone regexes and sleeps, then applies the estimate to the service.
+- Paste a handler in any common backend language. It counts queries, cache calls, HTTP calls and publishes, flags N+1 loops, bcrypt (and its cost factor), blocking on Tasks in C#, `synchronized` around I/O in Java, sync I/O, ReDoS-prone regexes and sleeps, then applies the estimate to the service.
 - Break things on purpose: kill a pod, a node or a whole zone; play a traffic spike, a day/night wave or a flash sale; turn on retries and watch a retry storm; switch on HPA and watch pods start (Spring takes longer than Go).
 - Deploy a new version with recreate, rolling, blue-green or canary, optionally buggy, and see downtime, capacity dips and automatic canary rollback.
 - Share a design as a link (needs Postgres), or export/import JSON. Your work autosaves in the browser.
 
-Ten templates are included: monolith on Docker, scaled monolith, microservices on Kubernetes, NestJS vs Go side by side, event-driven with Kafka, a docker-compose full stack, an LLM app, a zone outage, a retry storm and an N+1 query.
+Twelve templates are included: monolith on Docker, scaled monolith, microservices on Kubernetes, NestJS vs Go side by side, event-driven with Kafka, a docker-compose full stack, an LLM app, a zone outage, a retry storm, an N+1 query, four runtime traps side by side, and tail latency at scale (a search that fans out to 30 shards).
 
 ## Run it
 
@@ -111,9 +118,28 @@ For a service, capacity is the smallest of:
 - CPU: cores × replicas ÷ (framework overhead + handler work × runtime cost factor). Node, Python, Ruby and PHP use one core per process, so extra vCPU does nothing until you add workers.
 - Request slots, for thread-per-request runtimes: slots ÷ how long each request holds one, downstream waits included (Little's law).
 - DB pool: connections ÷ time each request holds them. If all pools together want more than `max_connections`, each gets its share.
-- Memory: per-worker baseline plus per-request memory for in-flight requests. Go over the limit and the pod is OOMKilled.
+- Memory: every process's native memory plus its heap, thread stacks and shared caches. Go over the container limit and the pod is OOMKilled; go over the language's own heap limit first and the process dies with its own error.
+- Thread pools that are smaller than they look: the libuv pool in Node (bcrypt, zlib, `dns.lookup`), carrier threads for pinned virtual threads, the .NET thread pool when code blocks on async.
 
 Queueing delay uses Sakasegawa's M/M/c approximation. Databases split reads over replicas, charge writes about 3× on the primary, and slow down about 4× when the hot data doesn't fit in RAM. Queues decouple: a slow consumer shows up as a growing backlog, not as errors. HPA follows the Kubernetes formula with a 10% tolerance, pod startup time and a scale-down delay.
+
+### Runtimes
+
+Each runtime has an allocation rate per request, a live heap, native memory and a collector model:
+
+- Go: the heap grows to live × (1 + GOGC/100) before the next cycle; each cycle marks the live heap (about 1.5 GiB/s per core) and stops the world for ~0.1 ms. With `GOMEMLIMIT` the GC runs harder near the limit, capped at 50% CPU, instead of letting the pod get OOMKilled. Since Go 1.25 `GOMAXPROCS` follows the CPU limit (at least 2).
+- JVM: the heap is 25% of the container unless you set `MaxRAMPercentage`. Under 2 CPUs or 1792 MiB the JVM quietly picks SerialGC. G1 young pauses grow with what survives, concurrent marking starts at 45% occupancy, and a heap that is nearly full means full GCs and then `OutOfMemoryError`. ZGC pauses stay under a millisecond but cost CPU and need headroom.
+- V8 (Node 24): old space defaults to half the container and every worker process sees the whole container, so four workers can outgrow it before V8 complains. Scavenges and mark-compact finalization block the event loop.
+- .NET: Server GC with DATAS, a hard heap limit at 75% of the container, Workstation GC on one CPU.
+- CPython, Ruby, PHP: reference counting plus a small cyclic collector, generational GC with YJIT memory, and per-request memory that is thrown away after each request.
+
+CPU limits are modelled the way CFS enforces them: a quota per 100 ms period. A period gets throttled when the pod wants more CPU in it than the quota, which is only possible when more threads can run than the limit allows. Request bursts and GC cycles both count. New JVM, .NET and JS pods start slower (JIT warm-up) and catch up as they serve traffic, so a blue-green switch or an HPA scale-out lands on cold pods.
+
+The coefficients come from runtime documentation and source (the Go GC guide, HotSpot ergonomics, V8 heap sizing, .NET GC settings, CPython's gc thresholds, the kernel's CFS bandwidth docs) and a few local measurements. They are starting points; profile your own service.
+
+### Tail latency
+
+The flow model gives averages. The request tracer samples single requests through the graph: lognormal service times (variability depends on the runtime), M/M/c queue waits that only some requests pay, GC pauses that catch requests while they run or when a reply arrives, throttling stalls, cold pods, fractional call counts, retries and timeouts. Parallel calls wait for the slowest one, which is why a page that fans out to 30 shards has a median close to one shard's p99. The sampler is seeded, so the same design gives the same percentiles.
 
 Defaults are conservative guesses for a small JSON endpoint on a modern cloud vCPU, not benchmark peaks. Treat the output as "which part breaks first and roughly when", and tune the numbers to what you measure. Every field is editable.
 
@@ -121,9 +147,11 @@ Defaults are conservative guesses for a small JSON endpoint on a modern cloud vC
 
 ```
 src/sim/catalog.ts     parts, runtimes and their default numbers
-src/sim/engine.ts      the flow model, clock (HPA, rollouts, backlog), "how much can it take"
+src/sim/engine.ts      the flow model, clock (HPA, rollouts, backlog, warm-up), "how much can it take"
+src/sim/runtime.ts     GC, heap limits, CFS throttling and JIT warm-up per runtime
+src/sim/tracer.ts      per-request sampling: percentiles, histogram, waterfalls
 src/sim/analyzer.ts    the paste-a-handler estimator
-src/sim/templates.ts   the ten starter designs
+src/sim/templates.ts   the twelve starter designs
 src/components/        canvas, nodes, inspector
 src/app/api/           health check and share links
 ```

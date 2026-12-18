@@ -35,7 +35,7 @@ async def register(user):
     password = bcrypt.hashpw(user.password, bcrypt.gensalt())
     return {"password": password}`);
   assert.equal(result.language, 'python');
-  assert.ok(result.cpuMs >= 60);
+  assert.ok(result.cryptoMs >= 60);
   assert.ok(result.findings.some(f => f.level === 'warn' && f.line === 3));
 });
 
@@ -160,4 +160,33 @@ test('analysis time grows linearly with input (no backtracking blowups)', () => 
   time(small); // warm up the JIT
   const ratio = time(big) / time(small);
   assert.ok(ratio < 30, `10x input took ${ratio.toFixed(1)}x as long`);
+});
+
+test('bcrypt cost sets the hashing time; blocking on Tasks and synchronized I/O are flagged', () => {
+  assert.equal(analyzeCode(`const hash = await bcrypt.hash(password, 12);`).cryptoMs, 260);
+  assert.equal(analyzeCode(`hash, _ := bcrypt.GenerateFromPassword(pw, bcrypt.DefaultCost)`).cryptoMs, 65);
+  const cs = analyzeCode(`public IActionResult Get(int id) {
+    var order = _db.Orders.FindAsync(id).Result;
+    return Ok(order);
+  }`);
+  assert.equal(cs.syncOverAsync, true);
+  const java = analyzeCode(`public synchronized Order load(long id) {
+    return jdbcTemplate.queryForObject("SELECT * FROM orders WHERE id = ?", mapper, id);
+  }`);
+  assert.equal(java.pinned, true);
+  assert.equal(analyzeCode(`public synchronized int add(int a) { return a + 1; }`).pinned, false);
+  const outside = analyzeCode(`public List<Order> all() {
+    synchronized (lock) { count++; }
+    return jdbcTemplate.query("SELECT id FROM orders LIMIT 10", mapper);
+  }`);
+  assert.equal(outside.pinned, false, 'the query runs after the lock is released');
+  const inside = analyzeCode(`public void save(Order o) {
+    synchronized (lock) {
+      jdbcTemplate.update("UPDATE orders SET total = ? WHERE id = ?", o.total, o.id);
+    }
+  }`);
+  assert.equal(inside.pinned, true);
+  const blocking = analyzeCode(`const hash = bcrypt.hashSync(password, 12);`);
+  assert.equal(blocking.cryptoMs, 0);
+  assert.ok(blocking.cpuMs >= 130, 'hashSync runs on the event loop');
 });

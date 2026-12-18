@@ -1,0 +1,285 @@
+// Single-request view of the system. The fluid model in engine.ts gives averages; real systems are
+// judged by their tail (p99, p99.9). Here we send thousands of simulated requests through the graph,
+// one at a time, sampling at every hop:
+//
+//   service time   lognormal around the node's mean CPU time (cv per runtime)
+//   queue wait     M/M/c: wait only with Erlang-C probability, then exponential; same mean as the fluid model
+//   pauses         GC / loop-blocking pauses hit a request if they overlap it
+//   throttling     CFS quota throttling delays some requests by up to the rest of a 100 ms period
+//   calls          N calls per request (fractional = sometimes), sequential or parallel (fan-out waits for the slowest)
+//   retries        a failed call is tried again, adding load and time
+//   timeouts       a service gives up after its timeout
+//
+// Everything is seeded, so the same state gives the same percentiles (no flicker between ticks).
+
+import { KIND } from './catalog.ts';
+import type { Graph, SimEdge, SimResult, TailParams } from './engine.ts';
+
+export type SpanPart = 'net' | 'queue' | 'work' | 'gc' | 'throttle';
+export type Span = {
+  id: string;
+  name: string;
+  depth: number;
+  start: number;  // ms from the start of the request
+  end: number;    // when this node answered, including everything it waited on
+  parts: Partial<Record<SpanPart, number>>; // where this node's own time went
+  ok: boolean;
+  note?: string;  // 'timeout', 'retry 2', 'cache hit', 'overloaded', 'async'...
+};
+export type Trace = { ms: number; ok: boolean; spans: Span[] };
+export type Tail = {
+  n: number;       // requests sampled
+  okRate: number;
+  mean: number;    // ms, successful requests
+  p50: number;
+  p90: number;
+  p99: number;
+  p999: number;
+  max: number;
+  hist: { lo: number; hi: number; ok: number; err: number }[]; // log-spaced latency buckets
+  perNode: Record<string, { n: number; p50: number; p99: number }>; // time from entering the node to its answer
+  traces: { p50?: Trace; p99?: Trace; worst?: Trace };
+};
+
+// mulberry32: tiny, fast, good enough for sampling
+function rng(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Erlang C: probability an arrival has to wait in an M/M/c queue at utilization rho. */
+export function erlangC(c: number, rho: number): number {
+  if (rho <= 0) return 0;
+  if (rho >= 1) return 1;
+  const k = Math.max(1, Math.round(c));
+  const a = k * rho;
+  let b = 1; // Erlang B, built up iteratively (stable for large k)
+  for (let i = 1; i <= k; i++) b = (a * b) / (i + a * b);
+  return b / (1 - rho * (1 - b));
+}
+
+const MAX_HOPS = 5000; // node visits per sampled request
+
+const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : NaN);
+
+export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: number } = {}): Tail | null {
+  const N = opts.n ?? 4000;
+  const seed = opts.seed ?? 42;
+  const byId = new Map(g.nodes.map((x) => [x.id, x]));
+  const role = (id: string) => KIND[byId.get(id)?.data.kind ?? '']?.role ?? 'external';
+  const out = new Map<string, SimEdge[]>();
+  for (const e of g.edges) {
+    if (!byId.has(e.source) || !byId.has(e.target) || role(e.source) === 'group' || role(e.target) === 'group') continue;
+    if (!out.has(e.source)) out.set(e.source, []);
+    out.get(e.source)!.push(e);
+  }
+  const sources = g.nodes.filter((x) => role(x.id) === 'source' && (res.nodes[x.id]?.in ?? 0) > 0);
+  const totalIn = sources.reduce((s, x) => s + res.nodes[x.id].in, 0);
+  if (!sources.length || totalIn <= 0) return null;
+
+  const perNode = new Map<string, number[]>();
+  const num = (v: unknown, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
+
+  // one request; spans are only collected when asked (for the traces we show)
+  const run = (i: number, spans: Span[] | null) => {
+    const r = rng(seed * 1_000_003 + i);
+    const normal = () => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+    const lognormal = (mean: number, cv: number) => {
+      if (mean <= 0) return 0;
+      const s2 = Math.log(1 + cv * cv);
+      return Math.exp(Math.log(mean) - s2 / 2 + Math.sqrt(s2) * normal());
+    };
+    const pick = (list: SimEdge[]) => {
+      const w = list.map((e) => res.edges[e.id]?.rps ?? 0);
+      const sum = w.reduce((a, b) => a + b, 0);
+      if (sum <= 0) return list[Math.floor(r() * list.length)];
+      let x = r() * sum;
+      for (let k = 0; k < list.length; k++) if ((x -= w[k]) <= 0) return list[k];
+      return list[list.length - 1];
+    };
+    const count = (e: SimEdge) => {
+      const c = Math.max(0, e.data?.calls ?? 1);
+      return Math.floor(c) + (r() < c - Math.floor(c) ? 1 : 0);
+    };
+
+    // the node's own time: network/base + queue + CPU + stalls
+    const ownTime = (tp: TailParams) => {
+      const parts: Partial<Record<SpanPart, number>> = {};
+      if (tp.baseMs > 0) parts.net = tp.baseMs;
+      if (tp.waitMs > 0) {
+        const pw = erlangC(tp.c, tp.rho);
+        if (tp.rho >= 1) parts.queue = tp.waitMs * (0.5 + r()); // saturated: everyone waits about the cap
+        else if (pw > 0 && r() < pw) parts.queue = -Math.log(1 - r()) * (tp.waitMs / pw);
+      }
+      let work = lognormal(tp.svcMs, tp.cv);
+      if (tp.cold && r() < tp.cold.share) work /= tp.cold.factor; // landed on a pod still warming up (JIT)
+      if (tp.pool) {
+        // Node/Bun thread pool (bcrypt, zlib): its own M/M/c queue
+        const pw = erlangC(tp.pool.c, tp.pool.rho);
+        if (tp.pool.rho >= 1) parts.queue = (parts.queue ?? 0) + tp.pool.waitMs * (0.5 + r());
+        else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.pool.waitMs / pw);
+        work += lognormal(tp.pool.svcMs, 0.2);
+      }
+      if (work > 0) parts.work = work;
+      const busy = (parts.queue ?? 0) + work;
+      const resumes = tp.resumes ?? 1; // a pause also catches replies that arrive while it runs
+      for (const p of tp.pauses) {
+        if (r() < Math.min(1, (p.perSec * (busy + p.ms * resumes)) / 1000)) parts.gc = (parts.gc ?? 0) + r() * lognormal(p.ms, 0.5);
+      }
+      if (tp.throttle && r() < tp.throttle.prob) parts.throttle = r() * tp.throttle.maxMs;
+      const total = Object.values(parts).reduce((a, b) => a + (b ?? 0), 0);
+      return { parts, total };
+    };
+
+    // deadline: once a caller has timed out, nothing below it matters for this request. The work cap
+    // keeps pathological designs (deep chains, retries at every level) from freezing the page.
+    let work = 0;
+    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string): { end: number; ok: boolean } => {
+      if (t0 >= deadline || ++work > MAX_HOPS) return { end: t0, ok: false };
+      const node = byId.get(id)!;
+      const st = res.nodes[id];
+      const tp = st?.tail;
+      const span: Span | null = spans ? { id, name: node.data.name, depth, start: t0, end: t0, parts: {}, ok: true, note } : null;
+      if (span) spans!.push(span);
+      const done = (end: number, ok: boolean, why?: string) => {
+        perNode.get(id)?.push(end - t0) ?? perNode.set(id, [end - t0]);
+        if (span) {
+          span.end = end;
+          span.ok = ok;
+          if (why) span.note = span.note ? `${span.note}, ${why}` : why;
+        }
+        return { end, ok };
+      };
+      if (!tp || st.mood === 'dead') return done(t0 + 1, false, 'down');
+      const own = ownTime(tp);
+      if (span) span.parts = own.parts;
+      let t = t0 + own.total;
+      if (r() < tp.fail) return done(t, false, st.limited > 0 && st.dropped <= 0 ? '429' : 'overloaded');
+
+      const kind = role(id);
+      const kids = (out.get(id) ?? []).filter((e) => !path.has(e.target));
+      const next = new Set(path).add(id);
+      const d = node.data;
+      if (kind === 'queue') return done(t, true, 'enqueued, consumers run async');
+      if (kind === 'router' || kind === 'cache' || kind === 'source') {
+        const hit = kind === 'router' ? num(d.cacheHit) : kind === 'cache' ? num(d.hitRate) : 0;
+        if (hit > 0 && r() < hit) return done(t, true, 'cache hit');
+        if (!kids.length) return done(t, true);
+        const e = pick(kids);
+        const half = (res.edges[e.id]?.hopMs ?? 0) / 2;
+        const res2 = visit(e.target, t + half, depth + 1, next, deadline);
+        return done(res2.end + half, res2.ok);
+      }
+      // services (and anything else that calls on): every outgoing edge, N calls each
+      const retries = kind === 'service' ? num(d.retries) : 0;
+      const timeout = tp.timeoutMs ?? Infinity;
+      const until = Math.min(deadline, t0 + timeout);
+      const call = (e: SimEdge, at: number) => {
+        const half = (res.edges[e.id]?.hopMs ?? 0) / 2; // cross-AZ / cross-region: half out, half back
+        let tt = at;
+        for (let a = 0; a <= retries && tt < until; a++) {
+          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined);
+          tt = res2.end + half;
+          if (res2.ok) return { end: tt, ok: true };
+        }
+        return { end: tt, ok: false };
+      };
+      let ok = true;
+      if (d.parallel) {
+        let end = t;
+        for (const e of kids) for (let k = count(e); k > 0 && t < until; k--) {
+          const c = call(e, t);
+          end = Math.max(end, c.end);
+          ok &&= c.ok;
+        }
+        t = end;
+      } else {
+        outer: for (const e of kids) for (let k = count(e); k > 0; k--) {
+          const c = call(e, t);
+          t = c.end;
+          if (!c.ok) {
+            ok = false;
+            break outer; // most code throws on the first failed call
+          }
+          if (t - t0 > timeout) break outer;
+        }
+      }
+      if (t - t0 > timeout) return done(t0 + timeout, false, 'timeout');
+      return done(t, ok);
+    };
+
+    // which client sends this request
+    let x = r() * totalIn;
+    let src = sources[sources.length - 1];
+    for (const s of sources) if ((x -= res.nodes[s.id].in) <= 0) {
+      src = s;
+      break;
+    }
+    work = 0;
+    return visit(src.id, 0, 0, new Set(), Infinity);
+  };
+
+  const ms = new Float64Array(N);
+  const okFlags = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    const v = run(i, null);
+    ms[i] = v.end;
+    okFlags[i] = v.ok ? 1 : 0;
+  }
+  const okIdx = [...Array(N).keys()].filter((i) => okFlags[i]).sort((a, b) => ms[a] - ms[b]);
+  const okMs = okIdx.map((i) => ms[i]);
+  const traceOf = (i: number | undefined): Trace | undefined => {
+    if (i === undefined) return undefined;
+    const spans: Span[] = [];
+    perNode.clear(); // re-running records nodes again; per-node stats are rebuilt below anyway
+    const v = run(i, spans);
+    return { ms: v.end, ok: v.ok, spans };
+  };
+
+  // per-node stats from the main pass (collect before re-running traces)
+  const nodeStats: Tail['perNode'] = {};
+  for (const [id, list] of perNode) {
+    list.sort((a, b) => a - b);
+    nodeStats[id] = { n: list.length, p50: quantile(list, 0.5), p99: quantile(list, 0.99) };
+  }
+
+  // log-spaced histogram, 4 buckets per decade from 0.1 ms to 100 s
+  const hist: Tail['hist'] = [];
+  for (let k = -4; k < 20; k++) hist.push({ lo: 10 ** (k / 4), hi: 10 ** ((k + 1) / 4), ok: 0, err: 0 });
+  for (let i = 0; i < N; i++) {
+    const v = Math.max(ms[i], 0.1);
+    const b = Math.min(hist.length - 1, Math.max(0, Math.floor(Math.log10(v) * 4) + 4));
+    if (okFlags[i]) hist[b].ok++;
+    else hist[b].err++;
+  }
+  while (hist.length && hist[hist.length - 1].ok + hist[hist.length - 1].err === 0) hist.pop();
+  while (hist.length && hist[0].ok + hist[0].err === 0) hist.shift();
+
+  let worst = 0;
+  for (let i = 1; i < N; i++) if (ms[i] > ms[worst]) worst = i;
+  const traces = {
+    p50: traceOf(okIdx[Math.floor(okIdx.length * 0.5)]),
+    p99: traceOf(okIdx[Math.min(okIdx.length - 1, Math.floor(okIdx.length * 0.99))]),
+    worst: traceOf(worst),
+  };
+
+  return {
+    n: N,
+    okRate: okIdx.length / N,
+    mean: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : NaN,
+    p50: quantile(okMs, 0.5),
+    p90: quantile(okMs, 0.9),
+    p99: quantile(okMs, 0.99),
+    p999: quantile(okMs, 0.999),
+    max: okMs.length ? okMs[okMs.length - 1] : NaN,
+    hist,
+    perNode: nodeStats,
+    traces,
+  };
+}
