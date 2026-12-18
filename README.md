@@ -55,6 +55,7 @@ The repo is also a small, complete example of shipping a Next.js app. Everything
 | Kubernetes | `k8s/` | Namespace, migrate Job, Deployment with probes, resources and a locked-down security context, Service, Ingress, HPA, PodDisruptionBudget, kustomization. |
 | CI/CD | `.github/workflows/ci.yml` | Typecheck, tests and build on every PR; image build with layer cache; a compose smoke test; pushes to GHCR on `main`. |
 | Health | `src/app/api/health/route.ts` | `/api/health` checks the database, `/api/health?live` only checks the process. |
+| Share API | `src/app/api/designs/`, `src/sim/design.ts` | Anonymous writes, so: body size capped while streaming, designs checked against an allowlist (server and browser), per-IP limit keyed on the proxy's address, plus body-size and rate limits on the Ingress. |
 
 ```bash
 docker compose up --build                 # app on :3000 with its own Postgres

@@ -5,6 +5,7 @@ import { Background, BackgroundVariant, Controls, MiniMap, ReactFlow, ReactFlowP
 import { CATEGORY_COLOR, KIND, KINDS, fmt, fmtMs, newNodeData, type NodeData } from '@/sim/catalog';
 import { advance, findMax, simulate, type Graph, type Live, type SimResult, type Strategy } from '@/sim/engine';
 import { TEMPLATES } from '@/sim/templates';
+import { sanitizeDesign } from '@/sim/design';
 import { BoxNodeView, FlowEdgeView, LIMIT_LABEL, MOOD_FACE, SimContext, ToyNodeView, type FlowEdge, type ToyNode } from './parts';
 import Inspector from './Inspector';
 
@@ -24,7 +25,6 @@ const PATTERNS: Record<Pattern, { label: string; at: (t: number) => number }> = 
   flash: { label: '🛒 Flash sale (10x)', at: (t) => (t % 90 > 70 ? 10 : 1) },
 };
 type Sample = { in: number; ok: number; lat: number };
-type Saved = { title: string; nodes: ToyNode[]; edges: FlowEdge[] };
 
 export default function Toybox() {
   return (
@@ -92,11 +92,13 @@ function App() {
     setHistory([]);
     setMaxInfo(undefined);
   };
+  // every design from outside (share link, file, localStorage) goes through the same allowlist; throws if invalid
   const load = useCallback(
-    (d: Saved, fit = true) => {
-      setTitle(d.title || 'Untitled');
-      setNodes(sortByDepth(d.nodes.map((n) => ({ ...n, selected: false }))));
-      setEdges(d.edges.map((e) => ({ ...e, type: 'flow', selected: false })));
+    (raw: unknown, fit = true) => {
+      const d = sanitizeDesign(raw);
+      setTitle(d.title);
+      setNodes(sortByDepth(d.nodes as ToyNode[]));
+      setEdges(d.edges as FlowEdge[]);
       resetClock();
       fitPending.current = fit;
     },
@@ -115,8 +117,14 @@ function App() {
     const t = TEMPLATES.find((x) => x.id === id);
     if (!t) return;
     localStorage.setItem(PREV_KEY, JSON.stringify({ title, nodes, edges }));
-    load({ title: t.title, ...t.build() } as Saved);
-    say(`${t.emoji} ${t.lesson}`, { label: '↩ Restore previous', run: () => load(JSON.parse(localStorage.getItem(PREV_KEY)!)) });
+    load({ title: t.title, ...t.build() });
+    say(`${t.emoji} ${t.lesson}`, { label: '↩ Restore previous', run: () => {
+        try {
+          load(JSON.parse(localStorage.getItem(PREV_KEY) ?? 'null'));
+        } catch {
+          say('Could not restore the previous design.');
+        }
+      } });
   };
 
   // first load: shared link > last session > a starter template
@@ -132,12 +140,12 @@ function App() {
         } catch {}
       }
       const t = TEMPLATES[0];
-      load({ title: t.title, ...t.build() } as Saved);
+      load({ title: t.title, ...t.build() });
     };
     if (shared) {
       fetch(`/api/designs/${encodeURIComponent(shared)}`)
         .then((r) => (r.ok ? r.json() : Promise.reject()))
-        .then((d) => load({ title: d.title, nodes: d.graph.nodes, edges: d.graph.edges }))
+        .then((d) => load(d))
         .catch(() => {
           say('That shared design was not found.');
           fallback();
@@ -282,8 +290,7 @@ function App() {
     file
       .text()
       .then((t) => {
-        const d = JSON.parse(t);
-        if (!Array.isArray(d.nodes) || !Array.isArray(d.edges) || d.nodes.some((n: ToyNode) => !KIND[n.data?.kind])) throw new Error();
+        const d = sanitizeDesign(JSON.parse(t));
         localStorage.setItem(PREV_KEY, JSON.stringify({ title, nodes, edges }));
         load(d);
       })

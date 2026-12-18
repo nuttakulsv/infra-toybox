@@ -3,6 +3,10 @@ kind: Ingress
 metadata:
   name: infra-toybox
   namespace: infra-toybox
+  annotations:
+    # Reject big bodies before they reach the app, and cap requests per client IP.
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+    nginx.ingress.kubernetes.io/limit-rpm: "600"
 spec:
   # nginx is the default class installed by ingress-nginx.
   ingressClassName: nginx
