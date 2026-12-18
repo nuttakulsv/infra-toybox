@@ -127,7 +127,7 @@ export function placement(g: Graph, live: Live): Map<string, { reps: number; ext
     for (let p = byId.get(id)?.parentId, i = 0; p && i < 50; p = byId.get(p)?.parentId, i++) if (byId.get(p)?.data.kind === 'k8s-node') return p;
   };
   const free = new Map<string, { cpu: number; mem: number }>();
-  const svcs: { id: string; node: string; cpu: number; mem: number; reps: number; extra: number }[] = [];
+  const svcs: { id: string; node: string; cpu: number; mem: number; reps: number; base: number; extra: number }[] = [];
   for (const y of g.nodes) {
     const node = nodeOf(y.id);
     if (!node) continue;
@@ -137,7 +137,8 @@ export function placement(g: Graph, live: Live): Map<string, { reps: number; ext
     if (role === 'service') {
       const rt = RUNTIMES[y.data.runtime as string] ?? RUNTIMES.go;
       const reps = live[y.id]?.replicas ?? n(y.data, 'replicas', 1);
-      svcs.push({ id: y.id, node, cpu: n(y.data, 'vCPU', 1), mem: n(y.data, 'ramGB', 1) * 1024, reps, extra: deployPhase(live[y.id]?.deploy, reps, rt.startupSec).extraPods });
+      const base = Math.min(reps, n(y.data, 'replicas', 1));
+      svcs.push({ id: y.id, node, cpu: n(y.data, 'vCPU', 1), mem: n(y.data, 'ramGB', 1) * 1024, reps, base, extra: deployPhase(live[y.id]?.deploy, reps, rt.startupSec).extraPods });
     } else if (role === 'database') {
       const k = (1 + n(y.data, 'readReplicas')) * n(y.data, 'shards', 1);
       room.cpu -= n(y.data, 'vCPU', 1) * k;
@@ -152,7 +153,10 @@ export function placement(g: Graph, live: Live): Map<string, { reps: number; ext
     room.mem -= k * x.mem;
     return k;
   };
-  for (const x of svcs) out.set(x.id, { reps: place(x, x.reps), extra: 0, pending: 0, node: x.node });
+  // pods already bound keep their place: the scheduler never evicts a running pod of the same priority to
+  // fit a new one, so the pods each spec asks for go first, then what the autoscaler added, then rollout surge
+  for (const x of svcs) out.set(x.id, { reps: place(x, x.base), extra: 0, pending: 0, node: x.node });
+  for (const x of svcs) out.get(x.id)!.reps += place(x, x.reps - x.base);
   for (const x of svcs) {
     const o = out.get(x.id)!;
     o.extra = place(x, x.extra);
@@ -508,7 +512,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
         const lv = live[id] ?? {};
         const { reps, ph, pending } = podsOf(id);
-        if (last && pending > 0) notes.push(`${pending} pod(s) Pending: ${byId.get(scheduled.get(id)!.node)!.data.name} has no room left for another ${fmt(n(d, 'vCPU', 1), 2)} vCPU / ${fmt(n(d, 'ramGB', 1), 2)} GB request.`);
+        // pods the autoscaler started that the scheduler had no room for (they retry every tick)
+        const waiting = pending + (lv.pending ?? []).filter((t) => t <= 1e-6).length;
+        if (last && waiting > 0) notes.push(`${waiting} pod(s) Pending: ${byId.get(scheduled.get(id)?.node ?? '')?.data.name ?? 'the node'} has no room left for another ${fmt(n(d, 'vCPU', 1), 2)} vCPU / ${fmt(n(d, 'ramGB', 1), 2)} GB request.`);
         const workers = rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1));
         const vcpu = n(d, 'vCPU', 1);
         const cores = rt.allCores ? vcpu : Math.min(vcpu, workers);
@@ -838,7 +844,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         ...(slot ? [{ c: slot.c, rho: slot.rho, wait: slot.waitMs }] : []),
       ]);
       const q = te?.quotaMs;
-      const stretch = q ? (Math.max(0, sMs - (te?.blockMs ?? 0) - q) * (CFS_PERIOD_MS - q)) / q : 0; // waits for the next period
+      // waits for the next period; the thread pool's work (bcrypt, zlib) draws on the same cgroup quota
+      const stretch = q ? (Math.max(0, sMs - (te?.blockMs ?? 0) + (pool?.svcMs ?? 0) - q) * (CFS_PERIOD_MS - q)) / q : 0;
       workShape.set(id, { sMs, cv, poolMs: pool?.svcMs ?? 0, stretch });
       ownMs.set(id, baseMs + sMs + wait + stall + coldMs + (pool ? pool.svcMs + pool.waitMs : 0) + (slot?.waitMs ?? 0) + stretch);
       if (conn) connOf.set(id, conn);

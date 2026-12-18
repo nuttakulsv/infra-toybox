@@ -616,3 +616,21 @@ test('a blocking sleep holds the loop but uses no CPU quota', () => {
   assert.ok(r.nodes.a.capacity > 3, `one loop, ~253 ms a request: ~4 rps, whatever the quota (${r.nodes.a.capacity})`);
   assert.ok(r.nodes.a.latency < 500);
 });
+
+test('autoscaling never evicts a running neighbour: the new pod stays Pending', () => {
+  const g = graph(
+    [['host', 'k8s-node', { vCPU: 2 }], ['u', 'users', { rps: 1700 }], ['a', 'go', { replicas: 1, minReplicas: 1, autoscale: true }, 'host'], ['b', 'go', { replicas: 1 }, 'host']],
+    [['u', 'a'], ['a', 'b']],
+  );
+  let live: Live = {};
+  for (let i = 0; i < 40; i++) live = advance(g, live, simulate(g, { live }), 1);
+  const r = simulate(g, { live });
+  assert.equal(live.a.replicas, 1);
+  assert.notEqual(r.nodes.b.limit, 'down');
+  assert.ok(r.nodes.a.notes.some((x) => /Pending/.test(x)));
+});
+
+test('thread-pool work (bcrypt) shares the pod CPU quota with the event loop', () => {
+  const lat = (vCPU: number) => simulate(graph([['u', 'users', { rps: 0.1 }], ['a', 'express', { replicas: 1, vCPU, cryptoMs: 260, timeoutMs: 2000 }]], [['u', 'a']])).nodes.a.latency;
+  assert.ok(lat(0.25) > 3 * lat(1), `260 ms of CPU at 25 ms per 100 ms period takes about a second (${lat(0.25)} vs ${lat(1)})`);
+});

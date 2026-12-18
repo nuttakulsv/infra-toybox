@@ -128,14 +128,17 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       }
       let work = lognormal(tp.svcMs, tp.cv);
       if (tp.cold && r() < tp.cold.share) work /= tp.cold.factor; // landed on a pod still warming up (JIT)
-      if (tp.quotaMs) work += (Math.max(0, work * (tp.cpuShare ?? 1) - tp.quotaMs) * (100 - tp.quotaMs)) / tp.quotaMs; // under one vCPU: wait out each CFS period
+      let cpu = work * (tp.cpuShare ?? 1);
       if (tp.pool) {
         // Node/Bun thread pool (bcrypt, zlib): its own M/M/c queue
         const pw = erlangC(tp.pool.c, tp.pool.rho);
         if (tp.pool.rho >= 1) parts.queue = (parts.queue ?? 0) + tp.pool.waitMs * 0.5 - Math.log(1 - r()) * tp.pool.waitMs * 0.5;
         else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.pool.waitMs / pw);
-        work += lognormal(tp.pool.svcMs, 0.2);
+        const poolWork = lognormal(tp.pool.svcMs, 0.2);
+        work += poolWork;
+        cpu += poolWork;
       }
+      if (tp.quotaMs) work += (Math.max(0, cpu - tp.quotaMs) * (100 - tp.quotaMs)) / tp.quotaMs; // under one vCPU: wait out each CFS period (pool threads share the quota)
       // waiting for a request thread: an M/M/c queue of its own (connections are waited for per query)
       if (tp.slot) parts.queue = (parts.queue ?? 0) + waitIn(tp.slot);
       if (work > 0) parts.work = work;
