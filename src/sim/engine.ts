@@ -1257,7 +1257,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live; dt?: nu
         const fresh = served + (sqs?.redelivering ?? 0); // new messages, and failed ones visible again
         const ampOf = (q: number) => (sqs || N <= 1 ? 1 : q >= 1 ? N : Number.isFinite(N) ? (1 - q ** N) / (1 - q) : 1 / (1 - q)); // deliveries per message
         // Kafka hands each partition to one consumer of a group, which works through it in order
-        const partitions = d.kind === 'kafka' ? Math.max(1, n(d, 'partitions', 1)) : Infinity;
+        // (loops run over the partitions: held to the field's range whatever the design says)
+        const partitions = d.kind === 'kafka' ? Math.min(FIELDS.partitions.max!, Math.max(1, Math.round(n(d, 'partitions', 1)))) : Infinity;
         const perMsgOf = (e: SimEdge) => Math.max(1e-3, svcInfo.get(e.target)?.holdMs ?? S[e.target].latency);
         // a broker that is down delivers nothing: the stored backlog waits for it
         const open = !down.has(id) && st.capacity > 0;
@@ -1743,7 +1744,7 @@ export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live 
       for (const [k, lag] of Object.entries(st.lagBy ?? {})) bl[k] = Math.max(0, (bl[k] ?? 0) + lag * dt);
       if (d.kind === 'kafka' && !d.fanout) {
         // backlog kept some other way (the design changed): it belongs to the topic's partitions
-        const P = Math.max(1, n(d, 'partitions', 1));
+        const P = Math.min(FIELDS.partitions.max!, Math.max(1, Math.round(n(d, 'partitions', 1))));
         for (const k of Object.keys(bl)) {
           const p = /^p(\d+)$/.exec(k)?.[1];
           if (p !== undefined && Number(p) < P) continue;
