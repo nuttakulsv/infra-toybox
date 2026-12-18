@@ -128,7 +128,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       }
       let work = lognormal(tp.svcMs, tp.cv);
       if (tp.cold && r() < tp.cold.share) work /= tp.cold.factor; // landed on a pod still warming up (JIT)
-      if (tp.quotaMs) work += (Math.max(0, work - tp.quotaMs) * (100 - tp.quotaMs)) / tp.quotaMs; // under one vCPU: wait out each CFS period
+      if (tp.quotaMs) work += (Math.max(0, work * (tp.cpuShare ?? 1) - tp.quotaMs) * (100 - tp.quotaMs)) / tp.quotaMs; // under one vCPU: wait out each CFS period
       if (tp.pool) {
         // Node/Bun thread pool (bcrypt, zlib): its own M/M/c queue
         const pw = erlangC(tp.pool.c, tp.pool.rho);

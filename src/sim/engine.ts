@@ -23,7 +23,7 @@ export type Deploy = { strategy: Strategy; t: number; badRate: number; rolledBac
 /** State that changes with the clock: autoscaled replicas, rollouts, queue backlog. */
 export type Live = Record<string, { replicas?: number; pending?: number[]; lowFor?: number; sinceScale?: number; deploy?: Deploy; backlog?: number; backlogs?: Record<string, number>; cold?: number[]; poolThreads?: number }>;
 
-export type Limit = 'cpu' | 'threads' | 'threadpool' | 'db-pool' | 'max-connections' | 'instances' | 'quota' | 'rate-limit' | 'memory' | 'heap' | 'disk' | 'down' | 'none';
+export type Limit = 'cpu' | 'blocked-loop' | 'threads' | 'threadpool' | 'db-pool' | 'max-connections' | 'instances' | 'quota' | 'rate-limit' | 'memory' | 'heap' | 'disk' | 'down' | 'none';
 export type Mood = 'idle' | 'chill' | 'busy' | 'sweaty' | 'fire' | 'dead';
 
 export type NodeStats = {
@@ -86,6 +86,7 @@ export type TailParams = {
   conn?: { c: number; rho: number; waitMs: number; db?: string; fail?: number }; // waiting for a database connection, per query to `db` (`fail`: never gets one in time)
   slot?: { c: number; rho: number; waitMs: number }; // waiting for a request thread, per pod
   quotaMs?: number; // CPU a thread gets per 100 ms CFS period, when the pod has less than one vCPU
+  cpuShare?: number; // the part of svcMs that is CPU (the rest blocks without using quota)
   fail: number;     // chance this node itself fails a request (overload, 429, errors, bad deploy)
   timeoutMs?: number;
   resumes?: number; // times a request wakes up here (start + each call it makes)
@@ -426,7 +427,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const workShape = new Map<string, { sMs: number; cv: number; poolMs: number; stretch: number }>(); // service time and its variability
   const svcInfo = new Map<string, { sMs: number; holdMs: number; timeoutMs: number; newShare: number; badRate: number }>();
   type Lanes = { c: number; holdMs: number; share: number; db?: string; fail?: number; per?: number }; // per: waits a request pays
-  const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: Lanes; slot?: Lanes; quotaMs?: number }>();
+  const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: Lanes; slot?: Lanes; quotaMs?: number; blockMs?: number }>();
   const queuesOf = new Map<string, { c: number; rho: number; wait: number }[]>(); // every queue in a node's own time
   const connOf = new Map<string, { c: number; rho: number; waitMs: number; db?: string; fail?: number }>(); // the wait for a connection, paid by each query
 
@@ -546,7 +547,10 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // A connection pool closes the loop: what the service can push through depends on how fast the
         // database answers, which depends on how hard the service pushes. Solve that directly (bisection)
         // instead of letting the passes chase it, which oscillates.
-        const cpuCap0 = Math.min((cores * upEff * 1000 * cont) / appMs, onPool ? (vcpu * upEff * 1000 * cont) / (appMs + crypto) : Infinity);
+        // what the loops (or cores) get through when a request takes `ms` of them: CPU work runs at the cores'
+        // pace, a blocking wait holds a worker's loop without needing any CPU
+        const loopCap = (ms: number) => (block > 0 ? (workers * upEff * 1000) / (((ms - block) * workers) / (cores * cont) + block) : (cores * upEff * 1000 * cont) / ms);
+        const cpuCap0 = Math.min(loopCap(appMs), onPool ? (vcpu * upEff * 1000 * cont) / (appMs - block + crypto) : Infinity);
         let dbCap = Infinity;
         let dbShiftMs = 0; // how much longer (or shorter) queries take at the solved database wait than last pass
         let conn: Lanes | undefined;
@@ -562,6 +566,13 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             capsNow.set(db, 0);
             for (const eid of x.edges) dbSends.set(eid, 0);
             dbCap = 0;
+            continue;
+          }
+          if (down.has(db) || S[db].limit === 'down') {
+            // nothing listening: a connection attempt is refused at once, so the pool never fills up
+            users.delete(id);
+            capsNow.set(db, Infinity);
+            for (const eid of x.edges) dbSends.delete(eid);
             continue;
           }
           // sequential queries hold one connection at a time, so busy connections never exceed request slots
@@ -639,7 +650,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // two passes: GC costs CPU, which lowers what gets through, which lowers the GC rate
         const rv1 = viewAt(Math.min(lamLoad, cpuCap0, slotCap, poolCap, dbCap));
         const gc1 = rt.allCores ? rv1.gcCpuMs : rv1.gcLoopMs;
-        const cpuCapGc = Math.min((cores * upEff * 1000 * cont) / (appMs + gc1), rt.allCores ? Infinity : (cores * upEff * 1000 * cont) / (appMs + rv1.gcCpuMs));
+        const cpuCapGc = Math.min(loopCap(appMs + gc1), rt.allCores ? Infinity : loopCap(appMs + rv1.gcCpuMs));
         const admittedEst = Math.min(lamLoad, cpuCapGc, slotCap, poolCap, dbCap);
         const rv = viewAt(admittedEst);
         const gcMs = rt.allCores ? rv.gcCpuMs : rv.gcLoopMs; // event loops and GIL processes stop for the pause itself
@@ -649,9 +660,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         throttle = vcpu < 1 ? undefined : rv.throttle; // under one core, the quota stretch below covers it
         servers = cores;
         queues = Math.max(up, 1e-9);
-        tighten((cores * upEff * 1000 * cont) / sMs, 'cpu');
-        if (onPool) tighten((vcpu * upEff * 1000 * cont) / (appMs + rv.gcCpuMs + crypto), 'cpu');
-        else if (!rt.allCores) tighten((cores * upEff * 1000 * cont) / (appMs + rv.gcCpuMs), 'cpu');
+        tighten(loopCap(sMs), block > sMs - block ? 'blocked-loop' : 'cpu');
+        if (onPool) tighten((vcpu * upEff * 1000 * cont) / (appMs - block + rv.gcCpuMs + crypto), 'cpu');
+        else if (!rt.allCores) tighten(loopCap(appMs + rv.gcCpuMs), block > appMs - block ? 'blocked-loop' : 'cpu');
         // slots are held through the queries, at the database wait solved above (last pass's wait would
         // make slots and database chase each other)
         const holdMs = Math.max(sMs, sMs + n(d, 'waitMs') + depMs + (onPool ? crypto : 0) + dbShiftMs);
@@ -711,6 +722,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           slot: threaded && Number.isFinite(slots) && up > 0 ? { c: slots, holdMs, share: 1 / up } : undefined,
           // under one vCPU, CFS gives a thread vCPU x 100 ms per 100 ms period: long work waits out every period
           quotaMs: vcpu < 1 ? vcpu * 100 : undefined,
+          blockMs: block, // a blocking sleep holds the loop but uses no quota
         });
         svcInfo.set(id, { sMs, holdMs, timeoutMs: n(d, 'timeoutMs', 10000), newShare: ph.newShare, badRate: lv.deploy?.rolledBack ? 0 : lv.deploy?.badRate ?? 0 });
         if (last) {
@@ -826,7 +838,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         ...(slot ? [{ c: slot.c, rho: slot.rho, wait: slot.waitMs }] : []),
       ]);
       const q = te?.quotaMs;
-      const stretch = q ? (Math.max(0, sMs - q) * (CFS_PERIOD_MS - q)) / q : 0; // waits for the next period
+      const stretch = q ? (Math.max(0, sMs - (te?.blockMs ?? 0) - q) * (CFS_PERIOD_MS - q)) / q : 0; // waits for the next period
       workShape.set(id, { sMs, cv, poolMs: pool?.svcMs ?? 0, stretch });
       ownMs.set(id, baseMs + sMs + wait + stall + coldMs + (pool ? pool.svcMs + pool.waitMs : 0) + (slot?.waitMs ?? 0) + stretch);
       if (conn) connOf.set(id, conn);
@@ -863,6 +875,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           conn,
           slot,
           quotaMs: te?.quotaMs,
+          cpuShare: te?.quotaMs && sMs > 0 ? Math.max(0, 1 - (te.blockMs ?? 0) / sMs) : undefined,
         };
       }
 

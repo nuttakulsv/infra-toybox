@@ -600,3 +600,19 @@ test('queues: the capacity finder tells request capacity and background capacity
   const m = findMax(TEMPLATES.find((t) => t.id === 'event-driven')!.build() as Graph)!;
   assert.ok(m.backgroundRps !== undefined && m.backgroundRps < m.saturationRps / 10);
 });
+
+// ---- round 9 ----
+
+test('a database that is down refuses at once: the pool never fills and nothing waits', () => {
+  const g = graph([['u', 'users', { rps: 100 }], ['api', 'go', { replicas: 1 }], ['db', 'postgres', { down: true }]], [['u', 'api'], ['api', 'db']]);
+  const r = simulate(g);
+  assert.notEqual(r.nodes.api.limit, 'db-pool');
+  assert.ok(r.nodes.api.latency < 10 && r.total.errorRate > 0.99);
+});
+
+test('a blocking sleep holds the loop but uses no CPU quota', () => {
+  const g = graph([['u', 'users', { rps: 1 }], ['a', 'fastapi', { replicas: 1, vCPU: 0.25, blockMs: 250 }]], [['u', 'a']]);
+  const r = simulate(g);
+  assert.ok(r.nodes.a.capacity > 3, `one loop, ~253 ms a request: ~4 rps, whatever the quota (${r.nodes.a.capacity})`);
+  assert.ok(r.nodes.a.latency < 500);
+});
