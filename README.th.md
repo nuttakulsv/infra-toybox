@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+ลองเล่นได้ที่ https://infra-toybox.nuttakul-sv.workers.dev (รันบน Cloudflare Workers ตอนนี้ปุ่มแชร์ลิงก์ยังปิดอยู่)
+
 สนามเด็กเล่นสำหรับออกแบบ system architecture ลากของมาวางบนจอได้เลย ทั้ง gateway, load balancer, reverse proxy, service, database, cache, queue, Docker host และ node ของ Kubernetes ต่อสายเข้าหากัน แล้วดู request วิ่งผ่านแต่ละจุดจริงๆ
 
 ทำมาเพื่อตอบคำถามที่ปกติในห้องประชุมได้แต่เดากัน

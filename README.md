@@ -2,6 +2,8 @@
 
 [ภาษาไทย](README.th.md)
 
+Try it: https://infra-toybox.nuttakul-sv.workers.dev (runs on Cloudflare Workers; share links are off there for now)
+
 A drag-and-drop playground for system architecture. Put gateways, load balancers, reverse proxies, services, databases, caches, queues, Docker hosts and Kubernetes nodes on a canvas, wire them up, and watch requests flow through.
 
 It answers the questions people usually guess at in design reviews:
