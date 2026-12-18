@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { db } from '@/lib/db';
+import { limiter } from '@/lib/ratelimit';
 import { sanitizeDesign } from '@/sim/design';
 
 const MAX_BYTES = 512 * 1024;
@@ -17,18 +18,9 @@ function clientIp(req: Request): string {
   return hops?.at(-1) ?? 'direct';
 }
 
-// Best-effort per-IP limit for anonymous saves, per process. The real limit lives at the
-// ingress (k8s/ingress.yaml); use Redis or the gateway when several replicas must share one.
-const hits = new Map<string, number[]>();
-function tooMany(key: string, max: number) {
-  const now = Date.now();
-  const recent = (hits.get(key) ?? []).filter((t) => now - t < 60_000);
-  recent.push(now);
-  hits.delete(key); // re-insert so Map order = least recently seen first
-  hits.set(key, recent);
-  if (hits.size > 10_000) hits.delete(hits.keys().next().value!);
-  return recent.length > max;
-}
+// Best-effort limits, per process. The real per-IP limit lives at the ingress (k8s/ingress.yaml);
+// use Redis or the gateway when several replicas must share one budget.
+const allow = limiter();
 
 // Read at most `max` bytes; null if the body is bigger.
 async function readCapped(req: Request, max: number): Promise<string | null> {
@@ -54,8 +46,8 @@ async function readCapped(req: Request, max: number): Promise<string | null> {
 export async function POST(req: Request) {
   const pool = db();
   if (!pool) return Response.json({ error: 'Sharing is off: no DATABASE_URL configured.' }, { status: 503 });
-  // global cap first (whatever the key), then per client
-  if (tooMany('*global*', 300) || tooMany(clientIp(req), 20)) return Response.json({ error: 'Too many saves, try again in a minute.' }, { status: 429 });
+  // per client first, so a refused client never spends the shared budget
+  if (!allow([[clientIp(req), 20], ['*global*', 300]])) return Response.json({ error: 'Too many saves, try again in a minute.' }, { status: 429 });
 
   const text = await readCapped(req, MAX_BYTES);
   if (text === null) return Response.json({ error: 'Design too large.' }, { status: 413 });
