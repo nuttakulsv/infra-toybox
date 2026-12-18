@@ -7,6 +7,7 @@ export type CodeAnalysis = {
   httpCalls: number;
   publishes: number;
   waitMs: number;
+  blockMs: number;        // a blocking wait inside async code (time.sleep in async def): holds the event loop
   cryptoMs: number;       // password hashing: native code, on a thread pool in Node/Bun
   syncOverAsync: boolean; // C# .Result / .Wait() on a Task
   pinned: boolean;        // Java synchronized around blocking I/O (pins virtual threads before JDK 24)
@@ -243,7 +244,8 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
   const rawLines = (typeof code === 'string' ? code : '').split(/\r\n?|\n/);
   const lines = sourceLines(rawLines);
   const language = detectLanguage(lines.map(line => line.text).join('\n'));
-  const result: CodeAnalysis = { language, cpuMs: 0, dbCalls: 0, cacheCalls: 0, httpCalls: 0, publishes: 0, waitMs: 0, cryptoMs: 0, syncOverAsync: false, pinned: false, findings: [] };
+  const result: CodeAnalysis = { language, cpuMs: 0, dbCalls: 0, cacheCalls: 0, httpCalls: 0, publishes: 0, waitMs: 0, blockMs: 0, cryptoMs: 0, syncOverAsync: false, pinned: false, findings: [] };
+  const asyncPython = /\basync\s+def\b/.test(lines.map((l) => l.text).join('\n'));
   let synchronizedLine = 0; // first blocking call inside a synchronized block or method
   let syncPending = 0;       // saw `synchronized`, its { has not opened yet
   let syncDepth = 0;
@@ -328,9 +330,17 @@ export function analyzeCode(code: string, cpuSpeed = 1, loopFactor = 10): CodeAn
     }
     if (regexes > 0 && nestedQuantifier(text)) add('warn', 'Nested regex quantifiers may cause ReDoS', line);
     for (const match of text.matchAll(waits)) {
-      const duration = waitDuration(text, match.index + match[0].length, match[0].slice(0, -1).trim(), language);
-      result.waitMs += Number.isFinite(duration) ? duration : 100;
-      add('warn', `Fixed wait adds ${Number.isFinite(duration) ? duration : 100} ms of latency`, line);
+      const name = match[0].slice(0, -1).trim();
+      const duration = waitDuration(text, match.index + match[0].length, name, language);
+      const ms = Number.isFinite(duration) ? duration : 100;
+      // time.sleep inside async def doesn't yield: the whole event loop stops for it (asyncio.sleep yields)
+      if (language === 'python' && asyncPython && (name === 'time.sleep' || name === 'sleep')) {
+        result.blockMs += ms;
+        add('bad', `time.sleep in an async handler blocks the event loop for ${ms} ms: nothing else runs meanwhile. Use await asyncio.sleep`, line);
+      } else {
+        result.waitMs += ms;
+        add('warn', `Fixed wait adds ${ms} ms of latency`, line);
+      }
     }
 
     const calls = callsOnLine(text, language);

@@ -2,12 +2,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { newNodeData, RUNTIMES, type Value } from './catalog.ts';
-import { advance, simulate, type Graph, type Live } from './engine.ts';
+import { advance, deployPhase, simulate, type Graph, type Live } from './engine.ts';
+import { analyzeCode } from './analyzer.ts';
+import { TEMPLATES } from './templates.ts';
 import { traceTail } from './tracer.ts';
 
-function graph(spec: [string, string, Record<string, Value>?][], links: [string, string, number?][]): Graph {
+function graph(spec: [string, string, Record<string, Value>?, string?][], links: [string, string, number?][]): Graph {
   return {
-    nodes: spec.map(([id, kind, o]) => ({ id, data: newNodeData(kind, id, o) })),
+    nodes: spec.map(([id, kind, o, parentId]) => ({ id, data: newNodeData(kind, id, o), parentId })),
     edges: links.map(([s, t, calls], i) => ({ id: `e${i}`, source: s, target: t, data: { calls: calls ?? 1 } })),
   };
 }
@@ -417,4 +419,90 @@ test('read replicas take no writes', () => {
     return 1 - simulate(g).total.errorRate;
   };
   assert.ok(ok(0) < 0.05 && ok(1) < 0.05, '20 parallel writes over 10 primary connections take two 60 ms waves');
+});
+
+// ---- round 7: how real parts behave ----
+
+test('an ingress routes by path: a dead route fails, its traffic does not move to the other services', () => {
+  const g = TEMPLATES.find((t) => t.id === 'microservices-k8s')!.build() as Graph;
+  g.nodes.find((x) => x.id === 'node-b')!.data.down = true;
+  const r = simulate(g);
+  assert.ok(r.total.errorRate > 0.15, `orders and payments are gone: ${r.total.errorRate}`);
+});
+
+test('least connections sends less to a slow backend', () => {
+  const g = graph([['u', 'users', { rps: 1000 }], ['lb', 'nginx', { algorithm: 'least-conn' }], ['a', 'go'], ['b', 'go', { waitMs: 200 }]], [['u', 'lb'], ['lb', 'a'], ['lb', 'b']]);
+  const r = simulate(g);
+  assert.ok(r.edges.e2.rps < 50 && Math.abs(r.nodes.a.inflight - r.nodes.b.inflight) < 0.5);
+});
+
+test('writes need the primary: replicas do not add write connections', () => {
+  const g = graph([['u', 'users', { rps: 1000 }], ['app', 'go', { replicas: 1, vCPU: 2, dbPool: 100 }], ['db', 'postgres', { maxConnections: 20, readReplicas: 5, readRatio: 0.5, latencyMs: 50 }]], [['u', 'app'], ['app', 'db']]);
+  const r = simulate(g);
+  assert.ok(r.nodes.db.capacity < 1000 && r.total.errorRate > 0.1, '25 writes in flight need more than 20 primary connections');
+});
+
+test('a work queue redelivers failed jobs and dead-letters them; core NATS drops what nobody takes', () => {
+  const sqs = graph([['u', 'users', { rps: 100 }], ['api', 'go'], ['q', 'sqs'], ['w', 'go'], ['sms', 'payment', { down: true }]], [['u', 'api'], ['api', 'q'], ['q', 'w'], ['w', 'sms']]);
+  const r = simulate(sqs);
+  assert.ok(Math.abs(r.nodes.w.in - 500) < 5, 'maxReceives 5: every message is tried five times');
+  assert.ok(r.nodes.q.notes.some((x) => x.includes('dead-letter')));
+  const nats = graph([['u', 'users', { rps: 100 }], ['api', 'go'], ['q', 'nats'], ['w', 'go', { down: true }]], [['u', 'api'], ['api', 'q'], ['q', 'w']]);
+  let live: Live = {};
+  for (let i = 0; i < 10; i++) live = advance(nats, live, simulate(nats, { live }), 1);
+  assert.equal(live.q?.backlog ?? 0, 0);
+  assert.ok(simulate(nats, { live }).nodes.q.notes.some((x) => x.includes('lost')));
+});
+
+test('request threads are a queue: one thread at 90% busy waits about as long as M/M/1 says', () => {
+  const g = graph([['u', 'users', { rps: 9 }], ['app', 'spring', { replicas: 1, vCPU: 4, threads: 1, waitMs: 100 }]], [['u', 'app']]);
+  assert.ok(simulate(g).nodes.app.latency > 500);
+});
+
+test('HPA divides by the CPU request: one event loop on 4 vCPU never reaches a 70% target', () => {
+  const g = graph([['u', 'users', { rps: 1500 }], ['app', 'nestjs', { replicas: 1, vCPU: 4, workers: 1, autoscale: true, minReplicas: 1, maxReplicas: 10, targetCpu: 70 }]], [['u', 'app']]);
+  let live: Live = {};
+  for (let i = 0; i < 60; i++) live = advance(g, live, simulate(g, { live }), 1);
+  assert.equal(live.app?.replicas ?? 1, 1);
+  assert.equal(live.app?.pending?.length ?? 0, 0);
+});
+
+test('a canary gets pods in proportion to its traffic', () => {
+  const ph = deployPhase({ strategy: 'canary', t: 35, badRate: 0 }, 10, 3);
+  assert.equal(ph.newShare, 0.5);
+  assert.equal(ph.extraPods, 5);
+});
+
+test('blue-green waits while the green pods do not fit on the node', () => {
+  const g = graph([['cl', 'k8s-cluster'], ['nd', 'k8s-node', { vCPU: 8, ramGB: 4 }, 'cl'], ['u', 'users', { rps: 1000 }], ['app', 'go', { replicas: 2, ramGB: 2 }, 'nd']], [['u', 'app']]);
+  let live: Live = { app: { deploy: { strategy: 'blue-green', t: 0, badRate: 0 } } };
+  for (let i = 0; i < 20; i++) live = advance(g, live, simulate(g, { live }), 1);
+  assert.equal(live.app?.deploy?.t, 0);
+  assert.ok(live.app?.deploy?.stuck);
+});
+
+test('time.sleep in async def blocks the event loop', () => {
+  const a = analyzeCode('import time\n@app.get("/")\nasync def route():\n    time.sleep(0.1)\n    return 1\n');
+  assert.equal(a.blockMs, 100);
+  const g = graph([['u', 'users', { rps: 200 }], ['app', 'fastapi', { replicas: 1, workers: 1, cpuMs: a.cpuMs, blockMs: a.blockMs }]], [['u', 'app']]);
+  assert.ok(simulate(g).nodes.app.capacity < 11);
+});
+
+test('cache misses use the caller own connection pool (cache-aside)', () => {
+  const pg20 = { latencyMs: 20, readRatio: 1 };
+  const g = graph([['u', 'users', { rps: 500 }], ['app', 'go', { replicas: 1, dbPool: 2 }], ['c', 'redis', { hitRate: 0 }], ['db', 'postgres', pg20]], [['u', 'app'], ['app', 'c'], ['c', 'db']]);
+  const r = simulate(g);
+  assert.equal(r.nodes.app.limit, 'db-pool');
+  assert.ok(r.nodes.app.capacity < 120);
+  assert.ok(Math.abs(r.edges.e2.rps - r.nodes.db.in) < 1, 'the cache-to-db wire shows the misses');
+});
+
+test('the AI template: cache hits never reach the LLM', () => {
+  const g = TEMPLATES.find((t) => t.id === 'ai-app')!.build() as Graph;
+  const llm = (hit: number) => {
+    g.nodes.find((x) => x.id === 'answer-cache')!.data.hitRate = hit;
+    return simulate(g).nodes['llm-api'].in;
+  };
+  assert.ok(Math.abs(llm(0.45) - 80 * 0.55) < 1, 'only misses become jobs');
+  assert.ok(llm(1) < 0.5);
 });

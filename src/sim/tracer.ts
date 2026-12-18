@@ -14,7 +14,7 @@
 
 import { KIND } from './catalog.ts';
 import { erlangC } from './mix.ts';
-import type { Graph, SimEdge, SimResult, TailParams } from './engine.ts';
+import { cacheAside, type Graph, type SimEdge, type SimResult, type TailParams } from './engine.ts';
 
 export type SpanPart = 'net' | 'queue' | 'work' | 'gc' | 'throttle';
 export type Span = {
@@ -63,7 +63,8 @@ const BUDGET = 500_000; // node visits per traceTail call; past it, stop samplin
 const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : NaN);
 
 /** budgetMs: stop sampling after this much wall time (keeping at least 100 requests), so a UI tick stays responsive */
-export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: number; budgetMs?: number } = {}): Tail | null {
+export function traceTail(g0: Graph, res: SimResult, opts: { n?: number; seed?: number; budgetMs?: number } = {}): Tail | null {
+  const g = cacheAside(g0); // the same wiring the flow model solved
   let N = opts.n ?? 4000;
   const seed = opts.seed ?? 42;
   const byId = new Map(g.nodes.map((x) => [x.id, x]));
@@ -121,11 +122,12 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.pool.waitMs / pw);
         work += lognormal(tp.pool.svcMs, 0.2);
       }
-      if (tp.conn) {
-        // waiting for a database connection: an M/M/c queue of its own
-        const pw = erlangC(tp.conn.c, tp.conn.rho);
-        if (tp.conn.rho >= 1) parts.queue = (parts.queue ?? 0) + tp.conn.waitMs * 0.5 - Math.log(1 - r()) * tp.conn.waitMs * 0.5;
-        else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.conn.waitMs / pw);
+      // waiting for a database connection, or for a request thread: M/M/c queues of their own
+      for (const q of [tp.conn, tp.slot]) {
+        if (!q) continue;
+        const pw = erlangC(q.c, q.rho);
+        if (q.rho >= 1) parts.queue = (parts.queue ?? 0) + q.waitMs * 0.5 - Math.log(1 - r()) * q.waitMs * 0.5;
+        else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (q.waitMs / pw);
       }
       if (work > 0) parts.work = work;
       const busy = (parts.queue ?? 0) + work;

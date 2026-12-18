@@ -208,8 +208,9 @@ function CodePanel({ node, edges, nodes, onNodeData, onEdgeData }: { node: ToyNo
   const roleOf = (e: FlowEdge) => KIND[nodes.find((x) => x.id === e.target)?.data.kind ?? '']?.role;
   const apply = () => {
     if (!result) return;
-    const patch: Partial<NodeData> = { cpuMs: result.cpuMs, waitMs: result.waitMs, cryptoMs: result.cryptoMs };
+    const patch: Partial<NodeData> = { cpuMs: result.cpuMs, waitMs: result.waitMs, cryptoMs: result.cryptoMs, blockMs: result.blockMs };
     const done: string[] = [`CPU ${result.cpuMs} ms`];
+    if (result.blockMs) done.push(`blocks the loop ${result.blockMs} ms`);
     if (result.cryptoMs) done.push(`hashing ${result.cryptoMs} ms`);
     if (node.data.runtime === 'dotnet') {
       patch.syncOverAsync = result.syncOverAsync;
@@ -255,6 +256,7 @@ function CodePanel({ node, edges, nodes, onNodeData, onEdgeData }: { node: ToyNo
             <dt>HTTP calls</dt><dd>{result.httpCalls}</dd>
             <dt>Publishes</dt><dd>{result.publishes}</dd>
             {result.waitMs > 0 && <><dt>Waits</dt><dd>{result.waitMs} ms</dd></>}
+            {result.blockMs > 0 && <><dt>Blocks loop</dt><dd>{result.blockMs} ms</dd></>}
           </dl>
           {result.findings.length > 0 && (
             <ul className="findings">

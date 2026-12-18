@@ -93,6 +93,7 @@ export const FIELDS: Record<string, Field> = {
   threads: { label: 'Threads per worker', type: 'number', min: 1, max: 4000, step: 1, help: 'request slots: a slot is held while waiting on the DB too', show: threaded },
   cpuMs: { label: 'Handler CPU work', type: 'number', min: 0, step: 0.1, unit: 'ms (Go-equivalent)', help: 'business logic per request; the runtime multiplies it. Each outgoing call adds ~0.05 ms of driver/serialization work. Paste code below to estimate.' },
   waitMs: { label: 'Fixed wait', type: 'number', min: 0, step: 1, unit: 'ms', help: 'sleeps, slow disk, anything that waits without CPU' },
+  blockMs: { label: 'Blocks the event loop', type: 'number', min: 0, max: 600000, step: 1, unit: 'ms', help: 'time.sleep, requests.get or readFileSync inside an async handler: the loop runs nothing else meanwhile, though the CPU sits idle', show: (d) => RUNTIMES[d.runtime as string]?.model === 'event-loop' },
   dbPool: { label: 'DB pool size', type: 'number', min: 1, max: 1000, step: 1, help: 'connections per worker process' },
   parallel: { label: 'Call dependencies in parallel', type: 'toggle', help: 'Promise.all / errgroup: latency = slowest call instead of the sum' },
   retries: { label: 'Retries on failure', type: 'number', min: 0, max: 5, step: 1, help: 'each retry multiplies load on a struggling dependency' },
@@ -105,12 +106,14 @@ export const FIELDS: Record<string, Field> = {
   limit: { label: 'Managed limit', type: 'number', min: 0, step: 500, unit: 'rps', help: 'quota of the managed service (0 = practically unlimited)' },
   latencyMs: { label: 'Base latency', type: 'number', min: 0, step: 0.1, unit: 'ms' },
   algorithm: {
-    label: 'Balancing',
+    label: 'Routing',
     type: 'select',
     options: [
       { value: 'round-robin', label: 'Round robin (by weight)' },
       { value: 'least-conn', label: 'Least connections' },
+      { value: 'path', label: 'By host / path' },
     ],
+    help: 'round robin / least conn: the wires are copies of one backend, and a dead one is skipped. By host / path: each wire is its own route (/orders, /pay); a route with nothing ready answers 503.',
   },
   cacheHit: { label: 'Cache hit ratio', type: 'number', min: 0, max: 1, step: 0.05, help: 'answered here without going further' },
   rateLimit: { label: 'Rate limit', type: 'number', min: 0, step: 100, unit: 'rps', help: '0 = off. Extra requests get 429.' },
@@ -124,6 +127,8 @@ export const FIELDS: Record<string, Field> = {
   workingSetGB: { label: 'Hot data size', type: 'number', min: 0, step: 1, unit: 'GB', help: 'if it does not fit in RAM, queries go to disk' },
   perInstance: { label: 'Throughput per broker', type: 'number', min: 1, step: 1000, unit: 'msg/s' },
   fanout: { label: 'Fan-out (pub/sub)', type: 'toggle', help: 'on: every consumer gets every message. off: consumers share the work' },
+  maxReceives: { label: 'Deliveries before DLQ', type: 'number', min: 1, max: 1000, step: 1, help: 'a message is deleted only when its consumer succeeds; a failed one comes back after the visibility timeout, this many times, then goes to the dead-letter queue (SQS maxReceiveCount, RabbitMQ delivery-limit)' },
+  jetstream: { label: 'JetStream (stored)', type: 'toggle', help: 'off = core NATS: at most once, so a subscriber that is offline or too slow misses those messages for good. on = a stored stream that consumers replay from' },
   errorRate: { label: 'Error rate', type: 'number', min: 0, max: 1, step: 0.01 },
   // runtime internals
   cryptoMs: { label: 'Hashing / crypto / zlib', type: 'number', min: 0, step: 5, unit: 'ms CPU', help: 'bcrypt cost 10 ≈ 65 ms, cost 12 ≈ 260 ms. Node and Bun run it on a small thread pool; Python async blocks the event loop; the rest use the request thread.' },
@@ -171,7 +176,7 @@ export type Kind = {
   defaults: Record<string, Value>;
 };
 
-const svcFields = ['runtime', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
+const svcFields = ['runtime', 'replicas', 'vCPU', 'ramGB', 'workers', 'threads', 'cpuMs', 'waitMs', 'blockMs', 'dbPool', 'parallel', 'retries', 'timeoutMs', 'autoscale', 'minReplicas', 'maxReplicas', 'targetCpu', 'cryptoMs', 'uvThreads', 'allocKB', 'cacheMB', 'gogc', 'goMemLimit', 'heapPct', 'jvmGc', 'oldSpaceMB', 'cpuAware', 'syncOverAsync', 'pinned'];
 const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   runtime,
   replicas: 2,
@@ -181,6 +186,7 @@ const svcDefaults = (runtime: string, extra: Record<string, Value> = {}) => ({
   threads: RUNTIMES[runtime].threads || 1,
   cpuMs: 0.5,
   waitMs: 0,
+  blockMs: 0,
   dbPool: 10,
   parallel: false,
   retries: 0,
@@ -229,13 +235,13 @@ export const KINDS: Kind[] = [
   { id: 'cdn', label: 'CDN', emoji: '🌐', role: 'router', category: 'Edge & routing', blurb: 'Caches static files at the edge. JSON is not cached by default.', fields: managedFields, defaults: managed(0, 15, { cacheHit: 0.9 }) },
   { id: 'waf', label: 'WAF', emoji: '🛡️', role: 'router', category: 'Edge & routing', blurb: 'Filters bad traffic before it reaches you.', fields: managedFields, defaults: managed(0, 1) },
   { id: 'alb', label: 'Load balancer (managed)', emoji: '⚖️', role: 'router', category: 'Edge & routing', blurb: 'Cloud L7 load balancer, scales by itself.', fields: managedFields, defaults: managed(0, 2) },
-  { id: 'apigw-managed', label: 'API Gateway (managed)', emoji: '🚪', role: 'router', category: 'Edge & routing', blurb: 'Managed API gateway. Has an account-level rps quota.', fields: managedFields, defaults: managed(10000, 10) },
-  { id: 'kong', label: 'API Gateway (Kong)', emoji: '🦍', role: 'router', category: 'Edge & routing', blurb: 'Self-hosted gateway: auth, rate limits, routing.', fields: routerFields, defaults: router(7000, 1.5) },
+  { id: 'apigw-managed', label: 'API Gateway (managed)', emoji: '🚪', role: 'router', category: 'Edge & routing', blurb: 'Managed API gateway. Has an account-level rps quota.', fields: managedFields, defaults: managed(10000, 10, { algorithm: 'path' }) },
+  { id: 'kong', label: 'API Gateway (Kong)', emoji: '🦍', role: 'router', category: 'Edge & routing', blurb: 'Self-hosted gateway: auth, rate limits, routing.', fields: routerFields, defaults: router(7000, 1.5, { algorithm: 'path' }) },
   { id: 'nginx', label: 'Nginx reverse proxy', emoji: '🔁', role: 'router', category: 'Edge & routing', blurb: 'Reverse proxy / load balancer / TLS termination.', fields: routerFields, defaults: router(25000, 0.4) },
   { id: 'haproxy', label: 'HAProxy', emoji: '🏎️', role: 'router', category: 'Edge & routing', blurb: 'Fast L4/L7 load balancer.', fields: routerFields, defaults: router(35000, 0.3) },
   { id: 'envoy', label: 'Envoy', emoji: '🛰️', role: 'router', category: 'Edge & routing', blurb: 'Proxy used by service meshes and gateways.', fields: routerFields, defaults: router(18000, 0.7) },
-  { id: 'traefik', label: 'Traefik', emoji: '🚦', role: 'router', category: 'Edge & routing', blurb: 'Proxy that configures itself from Docker / K8s labels.', fields: routerFields, defaults: router(12000, 0.8) },
-  { id: 'ingress', label: 'K8s Ingress', emoji: '🧭', role: 'router', category: 'Edge & routing', blurb: 'Ingress controller pods routing into Services.', fields: routerFields, defaults: router(18000, 0.7) },
+  { id: 'traefik', label: 'Traefik', emoji: '🚦', role: 'router', category: 'Edge & routing', blurb: 'Proxy that configures itself from Docker / K8s labels.', fields: routerFields, defaults: router(12000, 0.8, { algorithm: 'path' }) },
+  { id: 'ingress', label: 'K8s Ingress', emoji: '🧭', role: 'router', category: 'Edge & routing', blurb: 'Ingress controller pods routing into Services by host and path.', fields: routerFields, defaults: router(18000, 0.7, { algorithm: 'path' }) },
 
   // services
   { id: 'nestjs', label: 'NestJS API', emoji: '😺', role: 'service', category: 'Services', blurb: 'Node.js: one event loop per process. More vCPU needs more workers.', fields: svcFields, defaults: svcDefaults('nestjs') },
@@ -266,9 +272,9 @@ export const KINDS: Kind[] = [
 
   // messaging
   { id: 'kafka', label: 'Kafka topic', emoji: '📜', role: 'queue', category: 'Messaging', blurb: 'Durable log. Each consumer group reads everything.', fields: queueFields, defaults: { instances: 3, perInstance: 80000, latencyMs: 5, fanout: true } },
-  { id: 'rabbitmq', label: 'RabbitMQ queue', emoji: '🐰', role: 'queue', category: 'Messaging', blurb: 'Work queue: consumers share messages.', fields: queueFields, defaults: { instances: 1, perInstance: 12000, latencyMs: 4, fanout: false } },
-  { id: 'sqs', label: 'SQS queue', emoji: '📮', role: 'queue', category: 'Messaging', blurb: 'Managed queue, scales by itself.', fields: queueFields, defaults: { instances: 1, perInstance: 1e7, latencyMs: 15, fanout: false } },
-  { id: 'nats', label: 'NATS', emoji: '📡', role: 'queue', category: 'Messaging', blurb: 'Lightweight pub/sub.', fields: queueFields, defaults: { instances: 3, perInstance: 200000, latencyMs: 1, fanout: true } },
+  { id: 'rabbitmq', label: 'RabbitMQ queue', emoji: '🐰', role: 'queue', category: 'Messaging', blurb: 'Work queue: consumers share messages.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 12000, latencyMs: 4, fanout: false, maxReceives: 20 } },
+  { id: 'sqs', label: 'SQS queue', emoji: '📮', role: 'queue', category: 'Messaging', blurb: 'Managed queue, scales by itself.', fields: [...queueFields, 'maxReceives'], defaults: { instances: 1, perInstance: 1e7, latencyMs: 15, fanout: false, maxReceives: 5 } },
+  { id: 'nats', label: 'NATS', emoji: '📡', role: 'queue', category: 'Messaging', blurb: 'Lightweight pub/sub. Core NATS keeps nothing: turn on JetStream to store.', fields: [...queueFields, 'jetstream'], defaults: { instances: 3, perInstance: 200000, latencyMs: 1, fanout: true, jetstream: false } },
 
   // external
   { id: 'payment', label: 'Payment API', emoji: '💳', role: 'external', category: 'Third party', blurb: 'Card payments: slow and rate limited.', fields: extFields, defaults: { latencyMs: 400, rateLimit: 100, errorRate: 0.005 } },

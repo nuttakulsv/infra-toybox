@@ -228,12 +228,12 @@ export const TEMPLATES: Template[] = [
     id: 'ai-app',
     emoji: '🧠',
     title: 'AI app',
-    lesson: 'The LLM rate limit sets your real capacity, so cache answers and move slow work to a queue.',
+    lesson: 'The LLM rate limit sets your real capacity: answer repeats from the cache and queue only the misses, so the worker calls the LLM at a pace it accepts.',
     build: () => ({
       nodes: [
         toy('users', 'users', 0, 230, { rps: 80 }),
         toy('ai-api', 'fastapi', 300, 230),
-        toy('answer-cache', 'redis', 650, 50, { hitRate: 0.3 }),
+        toy('answer-cache', 'redis', 650, 50, { hitRate: 0.45 }),
         toy('app-db', 'postgres', 650, 230),
         toy('ai-jobs', 'sqs', 650, 410),
         toy('ai-worker', 'worker', 980, 410, { runtime: 'go' }),
@@ -242,9 +242,8 @@ export const TEMPLATES: Template[] = [
       edges: [
         edge('users', 'ai-api'),
         edge('ai-api', 'answer-cache'),
-        edge('answer-cache', 'llm-api'),
+        edge('answer-cache', 'ai-jobs'), // a miss becomes a job
         edge('ai-api', 'app-db'),
-        edge('ai-api', 'ai-jobs'),
         edge('ai-jobs', 'ai-worker'),
         edge('ai-worker', 'llm-api'),
       ],
