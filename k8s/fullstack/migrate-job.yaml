@@ -2,7 +2,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: infra-toybox-migrate
-  namespace: infra-toybox
+  namespace: infra-toybox-fullstack
 spec:
   # For schema-dependent releases, wait for this Job before rolling out the app.
   backoffLimit: 2
@@ -15,7 +15,8 @@ spec:
       restartPolicy: Never
       containers:
         - name: migrate
-          image: ghcr.io/OWNER/infra-toybox:latest
+          image: ghcr.io/nuttakulsv/infra-toybox:fullstack
+          imagePullPolicy: Always
           command: ["node", "scripts/migrate.mjs"]
           envFrom:
             - secretRef:

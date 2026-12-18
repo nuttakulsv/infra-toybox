@@ -46,3 +46,12 @@ test('rejects unknown kinds, dangling edges, and detaches parent loops', () => {
   const d = sanitizeDesign({ nodes: [box('a', 'b'), box('b', 'a')], edges: [] });
   assert.ok(d.nodes.some((n) => !n.parentId));
 });
+
+test('ids that are Object.prototype names are refused (they become object keys in the engine)', () => {
+  const node = (id: string) => ({ id, position: { x: 0, y: 0 }, data: { kind: 'go' } });
+  for (const id of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    assert.throws(() => sanitizeDesign({ nodes: [node(id)], edges: [] }), /bad node/, id);
+    assert.throws(() => sanitizeDesign({ nodes: [node('a'), node('b')], edges: [{ id, source: 'a', target: 'b' }] }), /bad edge/, id);
+  }
+  assert.equal({}.constructor, Object, 'nothing leaked onto Object.prototype');
+});

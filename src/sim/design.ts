@@ -19,6 +19,11 @@ export const LIMITS = { nodes: 500, edges: 2000, title: 120, name: 80, id: 64 };
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown, max: number) => (typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined);
+// ids become keys of plain objects in the engine: "__proto__" or "constructor" would reach Object.prototype
+const key = (v: unknown, max: number) => {
+  const s = str(v, max);
+  return s !== undefined && !(s in Object.prototype) ? s : undefined;
+};
 const num = (v: unknown, min: number, max: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : undefined);
 
 function cleanValue(key: string, v: unknown, dflt: Value): Value | undefined {
@@ -44,7 +49,7 @@ export function sanitizeDesign(raw: unknown): Design {
   const ids = new Set<string>();
   for (const n of graph.nodes) {
     if (!isObj(n) || !isObj(n.data) || !isObj(n.position)) throw new Error('bad node');
-    const id = str(n.id, LIMITS.id);
+    const id = key(n.id, LIMITS.id);
     const kind = typeof n.data.kind === 'string' && Object.hasOwn(KIND, n.data.kind) ? KIND[n.data.kind] : undefined;
     const x = num(n.position.x, -1e6, 1e6);
     const y = num(n.position.y, -1e6, 1e6);
@@ -80,7 +85,7 @@ export function sanitizeDesign(raw: unknown): Design {
   const edgeIds = new Set<string>();
   for (const e of graph.edges) {
     if (!isObj(e)) throw new Error('bad edge');
-    const id = str(e.id, LIMITS.id * 2 + 8);
+    const id = key(e.id, LIMITS.id * 2 + 8);
     const source = str(e.source, LIMITS.id);
     const target = str(e.target, LIMITS.id);
     if (!id || edgeIds.has(id) || !source || !target || !ids.has(source) || !ids.has(target)) throw new Error('bad edge');

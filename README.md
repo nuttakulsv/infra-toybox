@@ -2,7 +2,8 @@
 
 [ภาษาไทย](README.th.md)
 
-Try it: https://infra-toybox.nuttakul-sv.workers.dev (runs on Cloudflare Workers)
+Try it: https://infra-toybox.nuttakul-sv.workers.dev (the static web edition)
+or https://infra-toybox-fullstack.nuttakul-sv.workers.dev (the fullstack edition, with Postgres behind it)
 
 A drag-and-drop playground for system architecture. Put gateways, load balancers, reverse proxies, services, databases, caches, queues, Docker hosts and Kubernetes nodes on a canvas, wire them up, and watch requests flow through.
 
@@ -32,25 +33,35 @@ It answers the questions people usually guess at in design reviews:
 - Paste a handler in any common backend language. It counts queries, cache calls, HTTP calls and publishes, flags N+1 loops, bcrypt (and its cost factor), blocking on Tasks in C#, `synchronized` around I/O in Java, sync I/O, ReDoS-prone regexes and sleeps, then applies the estimate to the service.
 - Break things on purpose: kill a pod, a node or a whole zone; play a traffic spike, a day/night wave or a flash sale; turn on retries and watch a retry storm; switch on HPA and watch pods start (Spring takes longer than Go).
 - Deploy a new version with recreate, rolling, blue-green or canary, optionally buggy, and see downtime, capacity dips and automatic canary rollback.
-- Share a design as a link (needs Postgres), or export/import JSON. Your work autosaves in the browser.
+- Share a design as a link, or export/import JSON. Your work autosaves in the browser. Without a database the link carries the whole design in its `#` part (compressed, never sent to a server); with one, you get a short link to a stored snapshot.
 
-Twelve templates are included: monolith on Docker, scaled monolith, microservices on Kubernetes, NestJS vs Go side by side, event-driven with Kafka, a docker-compose full stack, an LLM app, a zone outage, a retry storm, an N+1 query, four runtime traps side by side, and tail latency at scale (a search that fans out to 30 shards).
+Twelve templates are included: monolith on Docker, scaled monolith, microservices on Kubernetes, NestJS vs Go side by side, event-driven with Kafka, a docker-compose full stack, an LLM app, a zone outage, a retry storm, an N+1 query, four runtime traps side by side, and tail latency at scale (an API that asks 30 database shards at once).
 
 ## Run it
 
+The simulator runs entirely in the browser, so the app comes in two editions built from the same code:
+
+| | web (default) | fullstack |
+|---|---|---|
+| What it is | A static site: HTML, JS and CSS in `out/` | The Next.js server plus Postgres |
+| Needs | Any static host (nginx, S3, Pages, Workers assets) | Node or a Worker, and a database |
+| Share links | The design rides in the link's `#` part | Short links to snapshots stored in Postgres (falls back to `#` links if the database is down) |
+| Build | `npm run build` | `npm run build:fullstack` |
+
 ```bash
 npm install
-npm run dev          # http://localhost:3000
+npm run dev          # http://localhost:3000, the web edition
 ```
 
-That's all you need. The database is optional and only used for share links.
-
-To turn sharing on, point `DATABASE_URL` at an empty Postgres database (see `.env.example`) and migrate:
+That's all you need. To try the fullstack edition, point `DATABASE_URL` at an empty Postgres database (see `.env.example`), migrate, and start it:
 
 ```bash
 cp .env.example .env.local   # then fill in DATABASE_URL
 node --env-file=.env.local scripts/migrate.mjs
+npm run dev:fullstack
 ```
+
+`next.config.ts` holds the switch: the web edition is a static export (`output: 'export'`) and leaves out the API routes, the fullstack edition (`EDITION=fullstack`) keeps them.
 
 ## Deploying it (the DevOps part)
 
@@ -58,32 +69,36 @@ The repo is also a small, complete example of shipping a Next.js app. Everything
 
 | Piece | File | Notes |
 |---|---|---|
-| Container image | `Dockerfile` | Multi-stage, Next.js standalone output, runs as a non-root user, has a `HEALTHCHECK`. |
-| Local stack | `docker-compose.yml` | Postgres, a one-shot `migrate` job, then the app once migrations succeed. |
+| Container images | `Dockerfile`, `deploy/nginx.conf` | Two targets. `web` (the default, last stage) is the static export on unprivileged nginx. `fullstack` is the Next.js standalone server. Both run as non-root users and have a `HEALTHCHECK`. |
+| Local stack | `docker-compose.yml` | `docker compose up` starts the web edition only. The `fullstack` profile adds Postgres, a one-shot `migrate` job, then the server once migrations succeed. |
 | Migrations | `scripts/migrate.mjs`, `db/migrations/` | Plain SQL files applied in order, each in a transaction, guarded by an advisory lock so two pods can't migrate at once. |
-| Kubernetes | `k8s/` | Namespace, migrate Job, Deployment with probes, resources and a locked-down security context, Service, Ingress, HPA, PodDisruptionBudget, kustomization. |
-| Cloudflare Workers | `vite.config.ts`, `cloudflare.config.ts` | The same app built with [vinext](https://github.com/cloudflare/vinext) (the Next.js API on Vite) and deployed as a Worker. No code changes; the Docker image still uses Next's own standalone build. |
-| CI/CD | `.github/workflows/ci.yml` | Typecheck, tests, the Next and Worker builds on every PR; image build with layer cache; a compose smoke test; pushes to GHCR on `main`. |
+| Kubernetes | `k8s/`, `k8s/fullstack/` | `k8s/` is the web edition: Deployment with probes, resources and a locked-down security context, Service, Ingress, HPA, PodDisruptionBudget. `k8s/fullstack/` adds the database Secret and a migrate Job, in its own namespace. |
+| Cloudflare Workers | `deploy/cloudflare-web/`, `vite.config.ts`, `cloudflare.config.ts` | The web edition goes up as static assets, no code running. The fullstack edition is built with [vinext](https://github.com/cloudflare/vinext) (the Next.js API on Vite) and runs as a Worker, no code changes; the Docker image still uses Next's own standalone build. |
+| CI/CD | `.github/workflows/ci.yml` | Typecheck, tests, both editions and the Worker build on every PR; both images built with layer cache; compose smoke tests for both; pushes to GHCR on `main` (`latest` is web, `fullstack` is the server). |
 | Health | `src/app/api/health/route.ts` | `/api/health` checks the database, `/api/health?live` only checks the process. |
 | Share API | `src/app/api/designs/`, `src/sim/design.ts` | Anonymous writes, so: body size capped while streaming, designs checked against an allowlist (server and browser), per-client limit keyed on an address the proxy sets (`X-Real-IP` or `CF-Connecting-IP`, IPv6 counted per /64) and shared across instances (Ingress limit on k8s, the Rate Limiting binding on Workers), a total storage cap, and a database login that can only read and insert. Plus body-size and rate limits on the Ingress. |
 
 ```bash
-docker compose up --build                 # app on :3000 with its own Postgres
+docker compose up --build                          # web edition on :3000
+docker compose --profile fullstack up --build      # plus the fullstack edition on :3001 with its own Postgres
 
-cp k8s/secret.example.yaml k8s/secret.yaml   # put the real DATABASE_URL in it (gitignored)
-kubectl apply -k k8s/
+kubectl apply -k k8s/                              # web edition
+cp k8s/fullstack/secret.example.yaml k8s/fullstack/secret.yaml   # real DATABASE_URL goes here (gitignored)
+kubectl apply -k k8s/fullstack/                    # fullstack edition
 ```
 
 Or skip containers and run it on Cloudflare's edge:
 
 ```bash
-npm run build:vinext    # Worker bundle in .cloudflare/
-npm run start:vinext    # try it locally in workerd, the Workers runtime
 npx cf auth login       # once
+npm run deploy:web      # static export uploaded as Workers static assets
+
+npm run build:vinext    # fullstack Worker bundle in .cloudflare/
+npm run start:vinext    # try it locally in workerd, the Workers runtime
 npm run deploy:vinext
 ```
 
-Both builds read the same `next.config.ts`. Standalone output is switched on only inside the Dockerfile (`NEXT_STANDALONE=1`), otherwise vinext would try to emit a Node server next to the Worker.
+Every build reads the same `next.config.ts`. Standalone output is switched on only inside the Dockerfile (`NEXT_STANDALONE=1`), otherwise vinext would try to emit a Node server next to the Worker. The web edition on Workers sends old short links (`?d=<id>`) on to the fullstack edition, where they live.
 
 On Workers the database goes through Hyperdrive. A Worker can't keep a pool between requests the way a pod can, so `src/lib/db.workers.ts` opens a client per query and Hyperdrive keeps the real pool next to Postgres. `vite.config.ts` swaps that file in for the Cloudflare build only. Setting it up:
 
@@ -99,7 +114,7 @@ npx cf hyperdrive create --name infra-toybox --origin-scheme postgresql --origin
   --mtls-ca-certificate-id <id> --mtls-sslmode verify-full --origin-connection-limit 5
 ```
 
-Put the Hyperdrive id in `cloudflare.config.ts` and deploy. Without it the Worker still runs; Share is just turned off.
+Put the Hyperdrive id in `cloudflare.config.ts` and deploy. Without it the Worker still runs; Share just makes `#` links instead of short ones.
 
 The live demo's Postgres server also hosts other apps' databases. That is why the app login has a connection limit and a 5 s statement timeout, why Hyperdrive may open at most 5 connections, and why saves stop once the designs table reaches `SHARE_STORAGE_MB` (100 MB by default). Anonymous writes on a shared server should never be able to take the neighbours down.
 
@@ -127,7 +142,7 @@ Routing follows what the part does: round robin and least connections treat thei
 
 Kubernetes placement follows the scheduler: a pod lands on a node only where its CPU and memory requests fit, so extra replicas, rollout pods and HPA pods that don't fit stay Pending. Under one vCPU, a long request waits out each CFS period (260 ms of work at 0.25 vCPU takes about a second). A consumer can be held to a rate, which turns a storm of 429s from a rate-limited API into a backlog. With queues in the design, "how much can it take" also says how far the background work keeps up, which can be far below what the request path takes.
 
-A crashed process refuses a connection at once, but a dead machine or zone answers nothing: callers wait out their own timeout while holding a thread or connection, which is how one dead dependency takes down a service that barely uses it. A worker does as many jobs at once as its concurrency allows (BullMQ, Celery, Sidekiq), so its throughput is concurrency divided by job time, and a Kafka consumer group never has more messages in hand than the topic has partitions. A Kafka record that fails is retried while its partition waits, then skipped or sent to a dead-letter topic. Connection pools count what each runtime really opens: a php-fpm child or gunicorn sync worker holds one, Go's database/sql has no cap unless you set one. Python handlers matter too: a plain def route runs in Starlette's 40-thread pool, and a sync client like requests inside async def stops the event loop for the whole round trip. Tomcat's 200 threads run at once on the host's cores, so a small CPU limit gets throttled even though the JVM sizes its own threads to the limit.
+A crashed process refuses a connection at once, but a dead machine or zone answers nothing: callers wait out their own timeout while holding a thread or connection, which is how one dead dependency takes down a service that barely uses it. A worker does as many jobs at once as its concurrency allows (BullMQ, Celery, Sidekiq), so its throughput is concurrency divided by job time, and a Kafka consumer group never has more messages in hand than the topic has partitions. A Kafka record that fails is retried while its partition waits, then skipped or sent to a dead-letter topic. Connection pools count what each runtime really opens: a php-fpm child or gunicorn sync worker holds one, Go's database/sql has no cap unless you set one. Python handlers matter too: a plain def route runs in Starlette's 40-thread pool, and a sync client like requests inside async def stops the event loop for the whole round trip. Tomcat's 200 threads run at once on the host's cores, so a small CPU limit gets throttled even though the JVM sizes its own threads to the limit. Opening a connection costs too: Django and php-fpm connect on every request by default, Go's database/sql keeps only 2 idle connections per pool, and each new one is a few round trips plus a forked backend on Postgres. An Elasticsearch search goes to every shard and waits for the slowest. A proxy gives up on a dead upstream at its own connect timeout, Kubernetes stops routing to a dead node once it is NotReady, and a machine out of memory has its biggest process killed.
 
 ### Runtimes
 

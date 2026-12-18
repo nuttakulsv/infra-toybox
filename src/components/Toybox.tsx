@@ -6,6 +6,7 @@ import { CATEGORY_COLOR, KIND, KINDS, fmt, fmtMs, newNodeData, type NodeData } f
 import { advance, findMax, rolloutKey, simulate, upgradeIdeas, type Graph, type Live, type SimResult, type Strategy, type Upgrade } from '@/sim/engine';
 import { TEMPLATES } from '@/sim/templates';
 import { sanitizeDesign } from '@/sim/design';
+import { packDesign, unpackDesign } from '@/lib/share-link';
 import { BoxNodeView, FlowEdgeView, LIMIT_LABEL, MOOD_FACE, SimContext, ToyNodeView, type FlowEdge, type ToyNode } from './parts';
 import Inspector from './Inspector';
 import { LatencyCard } from './TailPanel';
@@ -16,6 +17,9 @@ const nodeTypes = { toy: ToyNodeView, box: BoxNodeView };
 const edgeTypes = { flow: FlowEdgeView };
 const SAVE_KEY = 'toybox:design';
 const PREV_KEY = 'toybox:previous';
+// web (the default build): a static site with no server or database. fullstack: Next server + Postgres
+const WEB = process.env.NEXT_PUBLIC_EDITION === 'web';
+const FULLSTACK_URL = process.env.NEXT_PUBLIC_FULLSTACK_URL ?? ''; // where the web edition sends old short links
 const TICK_MS = 500;
 const TAIL_INTERVAL_MS = 2000;
 const THINK_SEC = 5; // "a user clicks something every 5 s" when turning rps into active users
@@ -79,7 +83,7 @@ function App() {
   const [capacityReply, setCapacityReply] = useState<CapacityReply>();
   const capacityRevision = useRef(0);
   const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
-  const [dbOn, setDbOn] = useState(false);
+  const [dbOn, setDbOn] = useState(false); // the fullstack edition with its database up: short share links
   const [filter, setFilter] = useState('');
   const [loaded, setLoaded] = useState(false);
   // Moving or selecting a part does not change the simulation graph.
@@ -154,10 +158,14 @@ function App() {
       } });
   };
 
-  // first load: shared link > last session > a starter template
+  // first load: shared link > last session > a starter template. Autosave waits until one of them is in, so a
+  // slow link can't overwrite the last session with an empty canvas
   useEffect(() => {
-    fetch('/api/health').then((r) => r.json()).then((h) => setDbOn(h.db === 'up')).catch(() => {});
+    if (!WEB) fetch('/api/health').then((r) => r.json()).then((h) => setDbOn(h.db === 'up')).catch(() => {});
     const shared = new URLSearchParams(location.search).get('d');
+    const packed = location.hash.startsWith('#d=') ? location.hash.slice(3) : '';
+    // a short link (?d=id) lives in the fullstack edition's database: send it there
+    if (shared && !packed && WEB && FULLSTACK_URL) return location.replace(FULLSTACK_URL + location.search);
     const fallback = () => {
       const saved = localStorage.getItem(SAVE_KEY);
       if (saved) {
@@ -169,16 +177,23 @@ function App() {
       const t = TEMPLATES[0];
       load({ title: t.title, ...t.build() });
     };
-    if (shared) {
-      fetch(`/api/designs/${encodeURIComponent(shared)}`)
-        .then((r) => (r.ok ? r.json() : Promise.reject()))
+    const open = (design: Promise<unknown>, failed: string) =>
+      design
         .then((d) => load(d))
         .catch(() => {
-          say('That shared design was not found.');
+          say(failed);
           fallback();
-        });
-    } else fallback();
-    setLoaded(true);
+        })
+        .finally(() => setLoaded(true));
+    // the link has done its job: a reload must not bring the shared design back over later edits
+    if (packed || shared) window.history.replaceState(null, '', location.pathname);
+    if (packed) open(unpackDesign(packed), 'That link is damaged or too large to open.');
+    else if (shared && !WEB) open(fetch(`/api/designs/${encodeURIComponent(shared)}`).then((r) => (r.ok ? r.json() : Promise.reject())), 'That shared design was not found.');
+    else {
+      if (shared) say('Short links (?d=…) are stored by the fullstack edition, and this copy has no database.');
+      fallback();
+      setLoaded(true);
+    }
   }, [load, say]);
 
   useEffect(() => {
@@ -395,13 +410,34 @@ function App() {
         load(d);
       })
       .catch(() => say('That file is not an infra-toybox design.'));
+  // with a database: a short link to a stored snapshot. Without one (or if saving fails): a link that carries
+  // the whole design in its hash, which works on any static host and stores nothing
   const share = async () => {
-    const r = await fetch('/api/designs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, graph: { nodes, edges } }) });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) return say(body.error ?? 'Could not save.');
-    const url = `${location.origin}/?d=${body.id}`;
-    await navigator.clipboard?.writeText(url).catch(() => {});
-    say(`Link copied: ${url}`);
+    let url = '';
+    let why = '';
+    if (dbOn) {
+      const r = await fetch('/api/designs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, graph: { nodes, edges } }) }).catch(() => null);
+      const body = r ? await r.json().catch(() => ({})) : {};
+      if (r?.ok && body.id) url = `${location.origin}/?d=${body.id}`;
+      else why = `${body.error ?? 'Could not save.'} `;
+    }
+    const copy = async (text: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false; // plain http, or the permission was refused
+      }
+    };
+    if (url) return say((await copy(url)) ? `Link copied: ${url}` : `Link: ${url}`);
+    try {
+      url = `${location.origin}${location.pathname}#d=${await packDesign({ title, nodes, edges })}`;
+    } catch {
+      return say(`${why}This design is too big for a link. Use ⬇ Export to share it as a file.`);
+    }
+    if (await copy(url)) return say(`${why}Link copied (${fmt(url.length / 1024, 1)} KB): the design rides in the link itself, nothing is stored.`);
+    window.history.replaceState(null, '', url);
+    say(`${why}Could not copy it automatically, so the link is in the address bar now. The design rides in it; nothing is stored.`);
   };
 
   const t = res?.total;
@@ -432,7 +468,7 @@ function App() {
           </select>
           <button className="pill accent" aria-busy={thinking} onClick={() => measure(graph)}>{thinking ? '🔍 Thinking…' : '🔍 How much can it take?'}</button>
           <div className="grow" />
-          <button className="pill" onClick={share} disabled={!dbOn} title={dbOn ? 'Save a snapshot and copy a share link' : 'Sharing needs DATABASE_URL on the server'}>🔗 Share</button>
+          <button className="pill" onClick={share} title={dbOn ? 'Save a snapshot and copy a short link' : 'Copy a link that carries the whole design (nothing is stored)'}>🔗 Share</button>
           <button className="pill" onClick={exportJson}>⬇ Export</button>
           <label className="pill">
             ⬆ Import

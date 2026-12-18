@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infra-toybox
+  namespace: infra-toybox-fullstack
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: infra-toybox
+  template:
+    metadata:
+      labels:
+        app: infra-toybox
+    spec:
+      securityContext:
+        fsGroup: 1001
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: infra-toybox
+      containers:
+        - name: app
+          image: ghcr.io/nuttakulsv/infra-toybox:fullstack
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            # ingress-nginx overwrites X-Real-IP, so the app may key rate limits on it
+            - name: TRUST_PROXY
+              value: "1"
+          envFrom:
+            - secretRef:
+                name: infra-toybox-db
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          # Probes use ?live: a database outage should not restart pods or pull them out of the Service.
+          startupProbe:
+            httpGet:
+              path: /api/health?live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/health?live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health?live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: next-cache
+              mountPath: /app/.next/cache
+      volumes:
+        # Next.js can write cache files even with a read-only container filesystem.
+        - name: next-cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infra-toybox
+  namespace: infra-toybox-fullstack
+spec:
+  type: ClusterIP
+  selector:
+    app: infra-toybox
+  ports:
+    - name: http
+      port: 80
+      targetPort: 3000

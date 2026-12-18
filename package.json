@@ -7,15 +7,18 @@
   "license": "MIT",
   "scripts": {
     "dev": "next dev",
+    "dev:fullstack": "EDITION=fullstack next dev",
     "build": "next build",
-    "start": "next start",
+    "build:fullstack": "EDITION=fullstack next build",
+    "start:fullstack": "EDITION=fullstack next start",
     "typecheck": "tsc --noEmit",
     "test": "node --test src/**/*.test.ts",
     "db:migrate": "node scripts/migrate.mjs",
-    "dev:vinext": "vite dev --port 3001",
-    "build:vinext": "vite build",
+    "dev:vinext": "EDITION=fullstack vite dev --port 3001",
+    "build:vinext": "EDITION=fullstack vite build",
     "start:vinext": "vite preview",
-    "deploy:vinext": "vinext-cloudflare deploy"
+    "deploy:vinext": "EDITION=fullstack vinext-cloudflare deploy",
+    "deploy:web": "NEXT_PUBLIC_FULLSTACK_URL=https://infra-toybox-fullstack.nuttakul-sv.workers.dev next build && cd deploy/cloudflare-web && cf deploy ../../out"
   },
   "engines": {
     "node": ">=22.18"

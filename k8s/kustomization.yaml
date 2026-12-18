@@ -3,9 +3,6 @@ kind: Kustomization
 namespace: infra-toybox
 resources:
   - namespace.yaml
-  # Create this file locally from secret.example.yaml before applying.
-  - secret.yaml
-  - migrate-job.yaml
   - deployment.yaml
   - ingress.yaml
   - hpa.yaml

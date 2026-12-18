@@ -2,7 +2,7 @@ import { bindings, defineConfig, defineWorker } from "cf/config";
 
 export default defineConfig({
   worker: defineWorker({
-    name: "infra-toybox",
+    name: "infra-toybox-fullstack",
     entrypoint: "vinext/server/fetch-handler",
     compatibilityDate: "2026-12-18",
     compatibilityFlags: ["nodejs_compat"], // pg needs Node built-ins

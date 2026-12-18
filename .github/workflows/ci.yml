@@ -21,11 +21,21 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run build:fullstack
       - run: npm run build:vinext   # the Cloudflare Worker build
 
   image:
     needs: check
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: web
+            sha_prefix: sha-
+            tag: latest
+          - target: fullstack
+            sha_prefix: fullstack-sha-
+            tag: fullstack
     permissions:
       contents: read
       packages: write
@@ -43,16 +53,17 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=sha,prefix=${{ matrix.sha_prefix }},format=short
+            type=raw,value=${{ matrix.tag }},enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: docker/build-push-action@v7
         with:
           context: .
+          target: ${{ matrix.target }}
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
 
   compose-smoke:
     needs: check
@@ -61,8 +72,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker compose up -d --build --wait --wait-timeout 120
-      - run: curl -f http://localhost:3000/api/health
-      - run: docker compose logs
+      - run: curl -f http://localhost:3000/
+      - run: docker compose --profile fullstack up -d --build --wait --wait-timeout 120
+      - run: curl -f http://localhost:3001/api/health
+      - run: docker compose --profile fullstack logs
         if: failure()
-      - run: docker compose down -v
+      - run: docker compose --profile fullstack down -v
         if: always()

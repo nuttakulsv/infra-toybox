@@ -2,7 +2,8 @@
 
 [English](README.md)
 
-ลองเล่นได้ที่ https://infra-toybox.nuttakul-sv.workers.dev (รันบน Cloudflare Workers)
+ลองเล่นได้ที่ https://infra-toybox.nuttakul-sv.workers.dev (ชุดเว็บ ไม่มี database)
+หรือ https://infra-toybox-fullstack.nuttakul-sv.workers.dev (ชุด fullstack ต่อ Postgres)
 
 สนามเด็กเล่นสำหรับออกแบบ system architecture ลากของมาวางบนจอได้เลย ทั้ง gateway, load balancer, reverse proxy, service, database, cache, queue, Docker host และ node ของ Kubernetes ต่อสายเข้าหากัน แล้วดู request วิ่งผ่านแต่ละจุดจริงๆ
 
@@ -32,54 +33,68 @@
 - แปะโค้ด handler ลงไปได้ (TS/JS, Go, Python, Java, PHP, Ruby, C#, Rust) ระบบจะนับจำนวน query, cache, HTTP call จับ N+1, bcrypt (พร้อมค่า cost), การรอ Task แบบ blocking ใน C#, `synchronized` ครอบ I/O ใน Java, sync I/O, regex ที่เสี่ยง ReDoS แล้วเอาตัวเลขไปใส่ให้ service นั้นเลย
 - ลองทำลายระบบเล่นได้ ฆ่า pod, ฆ่า node, ฆ่าทั้ง zone, ปล่อย traffic spike หรือ flash sale, เปิด retry ให้เกิด retry storm, เปิด HPA แล้วดู pod ใหม่ค่อยๆ ขึ้น
 - จำลองการ deploy เวอร์ชันใหม่ได้ 4 แบบ จะให้เวอร์ชันใหม่มีบั๊กด้วยก็ได้ จะเห็น downtime, capacity ที่หายไประหว่าง rollout และ canary ที่ rollback ให้เอง
-- แชร์ดีไซน์เป็นลิงก์ได้ (ต้องมี Postgres) หรือ export/import เป็น JSON งานจะ autosave ไว้ใน browser
+- แชร์ดีไซน์เป็นลิงก์ได้ หรือ export/import เป็น JSON งานจะ autosave ไว้ใน browser ถ้าไม่มี database ลิงก์จะพกดีไซน์ทั้งก้อนไว้หลัง `#` (บีบอัดไว้ และไม่ถูกส่งไปที่ server) ถ้ามี database จะได้ลิงก์สั้นที่ชี้ไปยังสำเนาที่เก็บไว้
 
-มี template ให้เริ่ม 12 แบบ เช่น monolith บน Docker, microservices บน Kubernetes, NestJS เทียบ Go, event-driven ด้วย Kafka, แอป LLM, zone ล่ม, retry storm, N+1, กับดักของ runtime 4 แบบวางเทียบกัน และ tail latency ของ search ที่ยิงไป 30 shard
+มี template ให้เริ่ม 12 แบบ เช่น monolith บน Docker, microservices บน Kubernetes, NestJS เทียบ Go, event-driven ด้วย Kafka, แอป LLM, zone ล่ม, retry storm, N+1, กับดักของ runtime 4 แบบวางเทียบกัน และ tail latency ของ API ที่ถาม database 30 shard พร้อมกัน
 
 ## เริ่มใช้
 
+ตัวจำลองรันใน browser ทั้งหมด แอปจึงแบ่งเป็นสองชุดจากโค้ดชุดเดียวกัน
+
+| | web (ค่าเริ่มต้น) | fullstack |
+|---|---|---|
+| คืออะไร | เว็บ static ล้วน (HTML, JS, CSS ใน `out/`) | Next.js server กับ Postgres |
+| ต้องมี | ที่วางไฟล์ static อะไรก็ได้ (nginx, S3, Pages, Workers assets) | Node หรือ Worker และ database |
+| ลิงก์แชร์ | ดีไซน์อยู่หลัง `#` ในลิงก์ | ลิงก์สั้นที่เก็บใน Postgres (ถ้า database ล่มจะกลับไปใช้ลิงก์ `#`) |
+| build | `npm run build` | `npm run build:fullstack` |
+
 ```bash
 npm install
-npm run dev          # http://localhost:3000
+npm run dev          # http://localhost:3000 ชุดเว็บ
 ```
 
-แค่นี้ก็ใช้ได้แล้ว database ไม่บังคับ ใช้แค่ตอนสร้างลิงก์แชร์
-
-ถ้าจะเปิดแชร์ ให้ตั้ง `DATABASE_URL` ไปที่ Postgres database เปล่าๆ (ดูตัวอย่างใน `.env.example`) แล้วรัน migration
+แค่นี้ก็ใช้ได้แล้ว ถ้าจะลองชุด fullstack ให้ตั้ง `DATABASE_URL` ไปที่ Postgres database เปล่าๆ (ดูตัวอย่างใน `.env.example`) รัน migration แล้วเปิด
 
 ```bash
 cp .env.example .env.local
 node --env-file=.env.local scripts/migrate.mjs
+npm run dev:fullstack
 ```
+
+สวิตช์อยู่ใน `next.config.ts` ชุดเว็บเป็น static export (`output: 'export'`) และตัด API route ออก ชุด fullstack (`EDITION=fullstack`) เก็บไว้ครบ
 
 ## ส่วน DevOps & Deployment
 
 repo นี้ตั้งใจให้เป็นตัวอย่างการ deploy Next.js แบบครบวงจรที่อ่านตามได้
 
-- `Dockerfile` แบบ multi-stage ใช้ standalone output รันด้วย user ที่ไม่ใช่ root มี HEALTHCHECK
-- `docker-compose.yml` ขึ้น Postgres แล้วรัน migrate ครั้งเดียว ผ่านแล้วค่อยเปิดแอป
+- `Dockerfile` แบบ multi-stage มีสอง target คือ `web` (ค่าเริ่มต้น เป็น stage สุดท้าย) เสิร์ฟ static export ด้วย nginx แบบ unprivileged ตาม `deploy/nginx.conf` กับ `fullstack` ที่ใช้ standalone server ของ Next ทั้งคู่รันด้วย user ที่ไม่ใช่ root และมี HEALTHCHECK
+- `docker-compose.yml` สั่ง `docker compose up` จะขึ้นแค่ชุดเว็บ ส่วน profile `fullstack` จะเพิ่ม Postgres รัน migrate ครั้งเดียว ผ่านแล้วค่อยเปิด server
 - `scripts/migrate.mjs` รันไฟล์ SQL ใน `db/migrations/` ตามลำดับ ทีละ transaction และล็อกด้วย advisory lock กันสอง pod migrate พร้อมกัน
-- `k8s/` มี Namespace, Job สำหรับ migrate, Deployment ที่มี probe, resource limit และ security context, Service, Ingress, HPA, PodDisruptionBudget และ kustomization
-- `vite.config.ts` กับ `cloudflare.config.ts` build แอปเดียวกันด้วย [vinext](https://github.com/cloudflare/vinext) (Next.js API บน Vite) แล้ว deploy เป็น Cloudflare Worker โดยไม่ต้องแก้โค้ด ส่วน Docker image ยังใช้ standalone build ของ Next ตามเดิม
-- `.github/workflows/ci.yml` ตรวจ type, รัน test, build ทั้งแบบ Next และแบบ Worker ทุก PR, build image แบบมี cache, smoke test ด้วย compose และ push ขึ้น GHCR เมื่อ merge เข้า main
+- `k8s/` คือชุดเว็บ มี Deployment ที่มี probe, resource limit และ security context, Service, Ingress, HPA, PodDisruptionBudget ส่วน `k8s/fullstack/` เพิ่ม Secret ของ database กับ Job สำหรับ migrate แยก namespace ของตัวเอง
+- `deploy/cloudflare-web/` เอาชุดเว็บขึ้น Cloudflare เป็น static assets ล้วน ไม่มีโค้ดรันฝั่ง server ส่วน `vite.config.ts` กับ `cloudflare.config.ts` build ชุด fullstack ด้วย [vinext](https://github.com/cloudflare/vinext) (Next.js API บน Vite) แล้ว deploy เป็น Worker โดยไม่ต้องแก้โค้ด Docker image ยังใช้ standalone build ของ Next ตามเดิม
+- `.github/workflows/ci.yml` ตรวจ type, รัน test, build ทั้งสองชุดและแบบ Worker ทุก PR, build image ทั้งสองตัวแบบมี cache, smoke test ทั้งสองชุดด้วย compose และ push ขึ้น GHCR เมื่อ merge เข้า main (`latest` คือชุดเว็บ `fullstack` คือ server)
 
 ```bash
-docker compose up --build
+docker compose up --build                          # ชุดเว็บที่ :3000
+docker compose --profile fullstack up --build      # เพิ่มชุด fullstack ที่ :3001 พร้อม Postgres ของตัวเอง
 
-cp k8s/secret.example.yaml k8s/secret.yaml   # ใส่ DATABASE_URL จริง (ไฟล์นี้ไม่ถูก commit)
-kubectl apply -k k8s/
+kubectl apply -k k8s/                              # ชุดเว็บ
+cp k8s/fullstack/secret.example.yaml k8s/fullstack/secret.yaml   # ใส่ DATABASE_URL จริง (ไฟล์นี้ไม่ถูก commit)
+kubectl apply -k k8s/fullstack/                    # ชุด fullstack
 ```
 
 หรือไม่ใช้ container เลย เอาขึ้น Cloudflare:
 
 ```bash
-npm run build:vinext    # ได้ Worker bundle ใน .cloudflare/
-npm run start:vinext    # ลองรันในเครื่องด้วย workerd (runtime เดียวกับ Workers)
 npx cf auth login       # ครั้งแรกครั้งเดียว
+npm run deploy:web      # อัปโหลด static export เป็น Workers static assets
+
+npm run build:vinext    # ได้ Worker bundle ของชุด fullstack ใน .cloudflare/
+npm run start:vinext    # ลองรันในเครื่องด้วย workerd (runtime เดียวกับ Workers)
 npm run deploy:vinext
 ```
 
-ทั้งสอง build อ่าน `next.config.ts` ไฟล์เดียวกัน standalone output จะเปิดเฉพาะใน Dockerfile (`NEXT_STANDALONE=1`) ไม่งั้น vinext จะพยายามสร้าง Node server ออกมาข้างๆ Worker ด้วย
+ทุก build อ่าน `next.config.ts` ไฟล์เดียวกัน standalone output จะเปิดเฉพาะใน Dockerfile (`NEXT_STANDALONE=1`) ไม่งั้น vinext จะพยายามสร้าง Node server ออกมาข้างๆ Worker ด้วย ชุดเว็บบน Workers จะส่งลิงก์สั้นแบบเก่า (`?d=<id>`) ต่อไปที่ชุด fullstack ซึ่งเป็นที่เก็บลิงก์เหล่านั้น
 
 บน Workers ต่อ database ผ่าน Hyperdrive เพราะ Worker เก็บ connection pool ข้าม request แบบ pod ไม่ได้ `src/lib/db.workers.ts` จะเปิด client ใหม่ทุก query แล้วให้ Hyperdrive เป็นคนถือ pool จริงไว้ใกล้ๆ Postgres ส่วน `vite.config.ts` จะสลับมาใช้ไฟล์นี้เฉพาะตอน build ขึ้น Cloudflare วิธีตั้งค่า:
 
@@ -95,7 +110,7 @@ npx cf hyperdrive create --name infra-toybox --origin-scheme postgresql --origin
   --mtls-ca-certificate-id <id> --mtls-sslmode verify-full --origin-connection-limit 5
 ```
 
-เอา id ของ Hyperdrive ใส่ใน `cloudflare.config.ts` แล้ว deploy ถ้าไม่ใส่ Worker ก็ยังรันได้ แค่ปุ่ม Share จะปิดไว้
+เอา id ของ Hyperdrive ใส่ใน `cloudflare.config.ts` แล้ว deploy ถ้าไม่ใส่ Worker ก็ยังรันได้ แค่ปุ่ม Share จะสร้างลิงก์ `#` แทนลิงก์สั้น
 
 Postgres ที่เดโมใช้อยู่มี database ของแอปอื่นอยู่ด้วย user ของแอปเลยถูกจำกัดจำนวน connection และตั้ง statement timeout ไว้ 5 วินาที Hyperdrive เปิด connection ได้ไม่เกิน 5 เส้น และพอตาราง designs ใหญ่ถึง `SHARE_STORAGE_MB` (ค่าเริ่มต้น 100 MB) ก็จะไม่รับเพิ่มแล้ว ระบบที่ให้ใครก็เขียนข้อมูลได้แบบไม่ต้อง login ไม่ควรมีทางทำให้แอปข้างๆ ล่มไปด้วย
 
@@ -113,7 +128,7 @@ capacity ของ service คือค่าที่น้อยที่ส�
 
 แต่ละส่วนทำงานตามที่ของจริงทำ load balancer แบบ round robin กับ least connections มองสายที่ออกไปว่าเป็นสำเนาของ backend ตัวเดียวกัน ตัวไหนตายก็ข้ามไป (least connections พยายามให้ connection ที่เปิดค้างเท่ากัน ตัวที่ช้าจึงได้งานน้อยลง) ส่วน ingress กับ API gateway route ตาม host และ path ถ้า route ไหนไม่มี pod พร้อมก็ตอบ 503 ไม่เอางานไปโยนให้ service อื่น cache อ่านแบบ cache-aside คือพอ miss แล้ว service ที่เรียกไปดึงข้อมูลเองด้วย connection pool ของตัวเอง write ใช้ได้แค่ `max_connections` ของ primary ไม่ว่าจะมี replica กี่ตัว work queue (SQS, RabbitMQ) จะลบ message ก็ต่อเมื่อ consumer ทำสำเร็จ ตัวที่พังจะกลับมาใหม่หลัง visibility timeout แล้วไปจบที่ dead-letter queue ส่วน core NATS ไม่เก็บอะไรไว้ให้ subscriber ที่ offline หรือรับไม่ทัน HPA คิด utilization เทียบกับ CPU request ของ pod pod ของ blue-green กับ canary ที่ node ไม่มีที่ลงจะค้างเป็น Pending แล้ว rollout ก็รอ ส่วน canary จะขยายจำนวน pod ตามสัดส่วน traffic ที่ได้ scheduler ของ Kubernetes วาง pod ลง node ได้ก็ต่อเมื่อ CPU และ memory request ยังพอ replica ส่วนเกิน pod ของ rollout หรือ pod ที่ HPA เพิ่ม ถ้าไม่มีที่ลงก็ค้างเป็น Pending pod ที่ได้ไม่ถึง 1 vCPU ต้องรอ CFS ทุกรอบ 100 ms (งาน 260 ms บน 0.25 vCPU ใช้เวลาราวหนึ่งวินาที) แต่ละ query ยืม connection จาก pool แล้วคืน จึงรอ connection เป็นราย query และ cache hit ไม่ต้องรอเลย consumer ของคิวตั้งเพดานอัตราได้ ทำให้ API ที่จำกัด rate ได้ backlog แทนที่จะโดน 429 ถล่ม ถ้าดีไซน์มีคิว ช่อง "รับได้แค่ไหน" จะบอกด้วยว่างานเบื้องหลังตามทันถึงกี่ rps ซึ่งอาจต่ำกว่าฝั่ง request มาก
 
-process ที่ crash จะปฏิเสธ connection ทันที แต่เครื่องหรือ zone ที่ตายจะเงียบไปเลย คนเรียกต้องรอจนหมด timeout ของตัวเองโดยถือ thread หรือ connection ไว้ตลอด dependency ตัวเดียวที่ตายจึงลาก service ที่แทบไม่ได้ใช้มันล่มไปด้วย worker ทำงานได้พร้อมกันเท่าที่ตั้ง concurrency ไว้ (BullMQ, Celery, Sidekiq) throughput จึงเท่ากับ concurrency หารเวลาต่องาน ส่วน consumer group ของ Kafka ถือ message พร้อมกันได้ไม่เกินจำนวน partition record ของ Kafka ที่พังจะถูก retry ทั้งที่ partition รออยู่ แล้วถูกข้ามหรือส่งไป dead-letter topic connection pool นับตามที่แต่ละ runtime เปิดจริง php-fpm หรือ gunicorn sync หนึ่ง process ถือหนึ่ง connection ส่วน database/sql ของ Go ไม่มีเพดานถ้าไม่ได้ตั้ง Cassandra ไม่มี primary การเขียนเป็นแค่การต่อ log บนแต่ละ replica และเพิ่ม node ก็ได้ capacity เพิ่ม handler ของ Python ก็มีผล route แบบ def ธรรมดาวิ่งใน thread pool 40 ตัวของ Starlette ส่วน client แบบ sync อย่าง requests ใน async def จะหยุด event loop ตลอดเวลาที่รอ thread 200 ตัวของ Tomcat วิ่งพร้อมกันบนทุก core ของเครื่อง CPU limit เล็กๆ จึงโดน throttle แม้ JVM จะตั้งขนาด thread ของตัวเองตาม limit แล้ว
+process ที่ crash จะปฏิเสธ connection ทันที แต่เครื่องหรือ zone ที่ตายจะเงียบไปเลย คนเรียกต้องรอจนหมด timeout ของตัวเองโดยถือ thread หรือ connection ไว้ตลอด dependency ตัวเดียวที่ตายจึงลาก service ที่แทบไม่ได้ใช้มันล่มไปด้วย worker ทำงานได้พร้อมกันเท่าที่ตั้ง concurrency ไว้ (BullMQ, Celery, Sidekiq) throughput จึงเท่ากับ concurrency หารเวลาต่องาน ส่วน consumer group ของ Kafka ถือ message พร้อมกันได้ไม่เกินจำนวน partition record ของ Kafka ที่พังจะถูก retry ทั้งที่ partition รออยู่ แล้วถูกข้ามหรือส่งไป dead-letter topic connection pool นับตามที่แต่ละ runtime เปิดจริง php-fpm หรือ gunicorn sync หนึ่ง process ถือหนึ่ง connection ส่วน database/sql ของ Go ไม่มีเพดานถ้าไม่ได้ตั้ง Cassandra ไม่มี primary การเขียนเป็นแค่การต่อ log บนแต่ละ replica และเพิ่ม node ก็ได้ capacity เพิ่ม handler ของ Python ก็มีผล route แบบ def ธรรมดาวิ่งใน thread pool 40 ตัวของ Starlette ส่วน client แบบ sync อย่าง requests ใน async def จะหยุด event loop ตลอดเวลาที่รอ thread 200 ตัวของ Tomcat วิ่งพร้อมกันบนทุก core ของเครื่อง CPU limit เล็กๆ จึงโดน throttle แม้ JVM จะตั้งขนาด thread ของตัวเองตาม limit แล้ว การเปิด connection ก็มีราคา Django กับ php-fpm ต่อใหม่ทุก request โดยค่าเริ่มต้น database/sql ของ Go เก็บ connection ว่างไว้แค่ 2 ตัวต่อ pool และทุกครั้งที่ต่อใหม่ต้องเสียหลาย round trip บวกกับให้ Postgres fork backend ใหม่ การค้นหาใน Elasticsearch ต้องถามทุก shard และรอตัวที่ช้าที่สุด proxy จะเลิกรอ upstream ที่ตายเมื่อถึง connect timeout ของตัวเอง Kubernetes เลิกส่งงานไปที่ node ที่ตายเมื่อมันเป็น NotReady และเครื่องที่ memory เต็มจะโดน kernel ฆ่า process ที่ใหญ่ที่สุดทิ้ง
 
 แต่ละ runtime มีอัตราการจอง memory ต่อ request, heap ที่มีชีวิตอยู่, native memory และโมเดล GC ของตัวเอง เช่น Go ปล่อย heap โตถึง live × (1 + GOGC/100) ก่อนเก็บรอบใหม่, JVM ใช้ heap แค่ 25% ของ container ถ้าไม่ตั้ง `MaxRAMPercentage` และถ้ามีไม่ถึง 2 CPU หรือ 1792 MiB จะเลือก SerialGC เอง, Node 24 ให้ old space ครึ่งหนึ่งของ container กับทุก worker process, .NET ใช้ Server GC กับ DATAS และเพดาน heap 75% ส่วน CPU limit คิดแบบที่ CFS ทำจริง คือ quota ต่อรอบ 100 ms รอบไหนอยากใช้ CPU เกิน quota (ซึ่งเกิดได้เมื่อมี thread วิ่งพร้อมกันมากกว่า limit) ก็โดนหยุดรอรอบถัดไป ทั้ง request ที่มาเป็นก้อนและรอบ GC มีผล pod ใหม่ของ JVM, .NET และ JS จะช้ากว่าปกติช่วงแรก (JIT warm-up) blue-green ที่สลับทีเดียวหรือ HPA ที่เพิ่ม pod จึงไปตกที่ pod เย็นๆ
 
