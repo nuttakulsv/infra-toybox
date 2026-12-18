@@ -805,3 +805,45 @@ test('opening connections: Django and php-fpm connect per request, Go reconnects
   const note = busy.nodes.api.notes.find((x) => /idle connections/.test(x));
   assert.ok(note && /\b3[0-3]%/.test(note), `about 1 query in 3 opens a connection: ${note}`);
 });
+
+test('round 11: a handshake lands on the requests that query, and a lazy pool past max_connections is refused', () => {
+  // 10% of requests make one query; a new connection costs 3 round trips of 400 ms, so only those miss a 1.5 s deadline
+  const sparse = (reuseConns: boolean) => simulate(graph([['u', 'users', { rps: 10 }], ['api', 'django', { timeoutMs: 1500, reuseConns }], ['db', 'postgres', { latencyMs: 400 }]], [['u', 'api'], ['api', 'db', 0.1]]));
+  assert.ok(Math.abs(sparse(false).nodes.api.success - 0.9) < 0.03, `${sparse(false).nodes.api.success}`);
+  assert.ok(sparse(true).nodes.api.success > 0.99);
+  // a single worker can't serve 500 rps: Postgres forks only for the queries that really arrive
+  const over = simulate(graph([['u', 'users', { rps: 500 }], ['api', 'django', { replicas: 1, workers: 1 }], ['db', 'postgres']], [['u', 'api'], ['api', 'db']]));
+  assert.ok(over.nodes.db.latency < 50, `no fork storm from requests that never ran: ${over.nodes.db.latency}`);
+  // five parallel queries, one usable connection (4 - 3 superuser slots): the other four get "too many clients"
+  const g = graph([['u', 'users', { rps: 1 }], ['api', 'go', { replicas: 1, dbPool: 10, parallel: true }], ['db', 'postgres', { maxConnections: 4, latencyMs: 20 }]], [['u', 'api'], ['api', 'db', 5]]);
+  const r = simulate(g);
+  assert.ok(r.nodes.api.success < 0.05 && traceTail(g, r)!.okRate < 0.05, `refused, not queued: ${r.nodes.api.success}`);
+});
+
+test('round 11: connection budgets count every server, the queue inside, and HikariCP whatever its threads', () => {
+  const reps = simulate(graph([['u', 'users', { rps: 150 }], ['api', 'rust', { replicas: 1, dbPool: 100 }], ['db', 'postgres', { maxConnections: 4, readReplicas: 3, readRatio: 1, latencyMs: 50 }]], [['u', 'api'], ['api', 'db']]));
+  assert.ok((reps.nodes.db.served * reps.nodes.db.latency) / 1000 < 4.05, '4 servers × (4 - 3 reserved) = 4 connections in flight at most');
+  const busy = simulate(graph([['u', 'users', { rps: 1000 }], ['api', 'go', { reuseConns: true }], ['db', 'postgres', { vCPU: 1, queryMs: 5, latencyMs: 1, readRatio: 1, maxConnections: 10 }]], [['u', 'api'], ['api', 'db']]));
+  assert.ok((busy.nodes.db.served * busy.nodes.db.latency) / 1000 < 7.05, 'queue, query and round trip all hold one of the 7 connections');
+  const go = (threads: number) => simulate(graph([['u', 'users', { rps: 10 }], ['s', 'spring', { replicas: 1, dbPool: 10, threads }], ['api', 'go'], ['db', 'postgres', { maxConnections: 13 }]], [['u', 'api'], ['s', 'db'], ['api', 'db']])).nodes.api.success;
+  assert.equal(go(1), go(200), 'Hikari opens its 10 at start either way');
+  const pair = simulate(graph([['u', 'users', { rps: 200 }], ['api', 'go', { replicas: 1, dbPool: 2 }], ['db', 'postgres', { latencyMs: 50 }]], [['u', 'api'], ['api', 'db']]));
+  assert.ok(!pair.nodes.api.notes.some((x) => /idle connections/.test(x)), 'a pool of 2 fits in the 2 idle slots');
+  const my = simulate(graph([['u', 'users', { rps: 10 }], ['api', 'django'], ['db', 'mysql']], [['u', 'api'], ['api', 'db']]));
+  assert.ok(my.nodes.db.notes.some((x) => /ProxySQL/.test(x)) && !my.nodes.db.notes.some((x) => /PgBouncer/.test(x)));
+});
+
+test('round 11: the OOM killer takes the biggest process first, and proxies keep or drop dead upstreams the way each product does', () => {
+  const oom = simulate(graph([['u', 'users', { rps: 10 }], ['h', 'docker', { ramGB: 1, vCPU: 8 }], ['a', 'go', { replicas: 5, cacheMB: 200 }, 'h'], ['b', 'go', { replicas: 1, cacheMB: 700, ramGB: 2 }, 'h']], [['u', 'a'], ['u', 'b']]));
+  assert.equal(oom.nodes.b.limit, 'memory', 'the 1.4 GB process goes first');
+  assert.ok((oom.nodes.a.replicas ?? 0) >= 1 && (oom.nodes.a.replicas ?? 0) < 5, 'then small pods until the rest fit');
+  const sole = (kind: string) => simulate(graph([['u', 'users', { rps: 10 }], ['lb', kind], ['h', 'docker', { down: true }], ['a', 'go', {}, 'h']], [['u', 'lb'], ['lb', 'a']])).nodes.u.latency;
+  assert.ok(Math.abs(sole('nginx') - 60000) < 100, 'nginx never marks a sole upstream down: proxy_connect_timeout');
+  assert.ok(Math.abs(sole('alb') - 10000) < 100, 'an ALB with no healthy target fails open');
+  assert.ok(sole('haproxy') < 5, 'HAProxy health checks: 503 at once');
+  const ing = graph([['u', 'users', { rps: 10 }], ['lb', 'ingress', { algorithm: 'round-robin' }], ['h', 'k8s-node', { down: true, vCPU: 8, ramGB: 32 }], ['a', 'go', {}, 'h'], ['b', 'go']], [['u', 'lb'], ['lb', 'a'], ['lb', 'b']]);
+  const r = simulate(ing);
+  const t = traceTail(ing, r, { n: 4000 })!;
+  assert.ok(r.nodes.u.success > 0.99 && t.okRate > 0.99, 'the dead pod is still an endpoint: 5 s connect timeout, then the next upstream');
+  assert.ok(Math.abs(r.nodes.u.latency - 2500) < 150 && Math.abs(t.mean - r.nodes.u.latency) < 250, `${r.nodes.u.latency} vs tracer ${t.mean}`);
+});

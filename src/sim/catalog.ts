@@ -341,6 +341,9 @@ export const PROXY_MS: Record<string, [connect: number, read: number]> = {
   waf: [10000, 60000],
 };
 
+/** Proxies that try the next upstream after a connect error or timeout by default (proxy_next_upstream). */
+export const NEXT_UPSTREAM = new Set(['nginx', 'ingress']);
+
 export function fmt(n: number, digits = 0): string {
   if (!Number.isFinite(n)) return '∞';
   const a = Math.abs(n);

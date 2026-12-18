@@ -12,7 +12,7 @@
 //
 // Everything is seeded, so the same state gives the same percentiles (no flicker between ticks).
 
-import { KIND, PROXY_MS } from './catalog.ts';
+import { KIND, NEXT_UPSTREAM, PROXY_MS } from './catalog.ts';
 import { erlangC } from './mix.ts';
 import type { Graph, SimEdge, SimResult, TailParams } from './engine.ts';
 
@@ -216,7 +216,16 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         const T = kind === 'router' ? PROXY_MS[String(d.kind)] : undefined;
         const lim = T ? Math.min(deadline, t + (res.nodes[e.target]?.silent ? T[0] : T[1])) : deadline;
         const res2 = visit(e.target, (kind === 'cache' ? connAt(caller, e.target, t, deadline) : t) + half, depth + 1, next, lim);
-        if (res2.end > lim) return done(lim + half, false, 'upstream timed out (504)');
+        if (!res2.ok && res2.end >= lim) {
+          // nothing answered the connect: nginx and ingress-nginx try another upstream that does answer
+          const alt = T && NEXT_UPSTREAM.has(String(d.kind)) && d.algorithm !== 'path' && res.nodes[e.target]?.silent ? pick(kids.filter((k) => !res.nodes[k.target]?.silent)) : undefined;
+          if (!alt) return done(lim + half, false, 'upstream timed out (504)');
+          const half2 = (res.edges[alt.id]?.hopMs ?? 0) / 2;
+          const lim2 = Math.min(deadline, lim + half + T![1]);
+          const res3 = visit(alt.target, lim + half + half2, depth + 1, next, lim2);
+          if (res3.end > lim2) return done(lim2 + half2, false, 'upstream timed out (504)');
+          return done(res3.end + half2, res3.ok);
+        }
         return done(res2.end + half, res2.ok);
       }
       // services (and anything else that calls on): every outgoing edge, N calls each
@@ -226,8 +235,14 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       const call = (e: SimEdge, at: number) => {
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2; // cross-AZ / cross-region: half out, half back
         let tt = at;
+        const wire = res.edges[e.id]?.connect; // opening a connection first, or being refused one
         for (let a = 0; a <= retries && tt < until && work <= MAX_HOPS; a++) {
           tt = connAt(tp, e.target, tt, until);
+          if (wire && wire.refuse > 0 && r() < wire.refuse) {
+            tt += wire.ms; // "too many clients": the attempt fails at once
+            continue;
+          }
+          if (wire && wire.p > 0 && r() < wire.p) tt += wire.ms;
           const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined, tp);
           tt = res2.end + half;
           if (res2.ok) return { end: tt, ok: true };

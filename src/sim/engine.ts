@@ -9,7 +9,7 @@
 // M/M/c approximation. It is a teaching model, not a benchmark: good for "which part breaks
 // first and roughly when", not for exact numbers.
 
-import { FIELDS, KIND, PROXY_MS, RUNTIMES, fmt, fmtMs, type NodeData, type Role, type Value } from './catalog.ts';
+import { FIELDS, KIND, NEXT_UPSTREAM, PROXY_MS, RUNTIMES, fmt, fmtMs, type NodeData, type Role, type Value } from './catalog.ts';
 import { attempts, blend, both, deadline, fanout, floor as lowest, instant, mean, okShare, queued, repeat, retry, shift, step, then, type Mix } from './mix.ts';
 import { runtimeView, warmFactor, type Pause } from './runtime.ts';
 export type { Pause };
@@ -99,7 +99,7 @@ export type TailParams = {
 };
 export type GroupStats = { cpu: number; cpuCap: number; mem: number; memCap: number; contention: number; down: boolean };
 export type Totals = { in: number; ok: number; errorRate: number; latency: number; inflight: number; bottleneck?: { id: string; name: string; limit: Limit; util: number } };
-export type SimResult = { nodes: Record<string, NodeStats>; edges: Record<string, { rps: number; ok: number; hopMs: number }>; groups: Record<string, GroupStats>; total: Totals };
+export type SimResult = { nodes: Record<string, NodeStats>; edges: Record<string, { rps: number; ok: number; hopMs: number; connect?: { p: number; ms: number; refuse: number } }>; groups: Record<string, GroupStats>; total: Totals };
 
 const SATURATED_MS = 5000; // what "the queue is full" feels like for nodes without a timeout
 const ITERATIONS = 60;
@@ -336,7 +336,22 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const mixOf = new Map<string, Mix>();
   const ownBase = new Map<string, number>(); // fixed part of a node's own time (network, think time)
   const depMeanOf = new Map<string, number>(); // what a service's calls took on average, last pass
-  const edgeMix = (e: SimEdge) => shift(mixOf.get(e.target) ?? instant, hop.get(e.id)!);
+  // Which backends a proxy still sends to. Most drop one at its first failed health check and answer 503 when
+  // none is left. An ALB with every target unhealthy fails open and sends to all of them, Envoy does the same
+  // below its 50% panic threshold, nginx never marks a sole upstream down, and ingress-nginx sends to every pod
+  // still in the Service's endpoints, which keep a dead node's pods until the node is NotReady.
+  const routable = (kind: string, kids: SimEdge[], healthy: SimEdge[]) => {
+    if (kind === 'ingress') return kids.filter((e) => healthy.includes(e) || silent.has(e.target));
+    if (kind === 'envoy' ? healthy.length < kids.length / 2 : !healthy.length && (kind === 'alb' || (kind === 'nginx' && kids.length === 1))) return kids;
+    return healthy;
+  };
+  const edgeMix = (e: SimEdge) => {
+    const m = shift(mixOf.get(e.target) ?? instant, hop.get(e.id)!);
+    const w = wires.get(e.id);
+    if (!w) return m;
+    const opened = w.p > 0 ? blend([{ m: shift(m, w.ms), w: w.p }, { m, w: 1 - w.p }]) : m;
+    return w.refuse > 0 ? blend([{ m: step(w.ms, 0, 0), w: w.refuse }, { m: opened, w: 1 - w.refuse }]) : opened;
+  };
   // weighted branches to blend; wires to the same place with the same hop are one branch
   const branches = (list: { e: SimEdge; w: number }[]) => {
     const m = new Map<string, { e: SimEdge; w: number }>();
@@ -360,7 +375,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     return (rt.model === 'threads' || rt.model === 'sync') && !d.parallel ? Math.min(size, Math.max(1, n(d, 'threads', rt.threads || 1))) : size;
   };
   const connBudget = (d: NodeData) => {
-    const [M, R, rr] = [n(d, 'maxConnections', 100) * n(d, 'shards', 1), n(d, 'readReplicas'), n(d, 'readRatio', 0.8)];
+    // Postgres keeps superuser_reserved_connections (3) out of max_connections on every server, replicas too
+    const per = Math.max(1, n(d, 'maxConnections', 100) - (d.kind === 'postgres' ? 3 : 0));
+    const [M, R, rr] = [per * n(d, 'shards', 1), n(d, 'readReplicas'), n(d, 'readRatio', 0.8)];
     return M / Math.max(1e-9, 1 - rr + rr / (1 + R));
   };
   // a database can't hold more queries than it has connections: once max_connections are all busy the queue
@@ -368,14 +385,15 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const dbWaitCap = (id: string) => {
     const d = byId.get(id)!.data;
     if (role(id) !== 'database' || d.managed || !(S[id].capacity > 0) || !Number.isFinite(S[id].capacity)) return SATURATED_MS;
-    return Math.min(SATURATED_MS, (connBudget(d) * 1000) / S[id].capacity);
+    // (a connection is held for the round trip and the query too, so those come out of the time to wait)
+    return Math.max(0, Math.min(SATURATED_MS, (connBudget(d) * 1000) / S[id].capacity - n(d, 'latencyMs', 1) - (queueOf.get(id)?.sMs ?? n(d, 'queryMs', 0.2))));
   };
   const isPooledDb = (id: string) => role(id) === 'database' && !byId.get(id)!.data.managed;
   // connections one process of a service can use on each pooled database: its pool, cut down to its share
   // when all pools together want more than max_connections
   const lanesOf = (id: string): Record<string, number> => {
     const out: Record<string, number> = {};
-    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(Math.min(poolOf(byId.get(id)!.data) * (eagerPool(id) ? poolShare.get(db) ?? 1 : 1), lazyCapOf(id, db) / Math.max(1e-9, svcProcs(id)))));
+    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(poolOf(byId.get(id)!.data) * (eagerPool(id) ? poolShare.get(db) ?? 1 : 1)));
     return out;
   };
   // load a crashed service would get if its callers had not given up on it (keeps crash state from flapping)
@@ -407,11 +425,6 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
 
   // connection budget: if pools together want more than max_connections, each gets a share
   // (only pods that are running hold connections: a down service or a recreate in progress holds none)
-  // a lazy pool that finds no room left under max_connections gets "too many clients" past its share
-  const lazyCapOf = (id: string, db: string) => {
-    const lz = lazyRoom.get(db);
-    return !eagerPool(id) && lz && lz.want > lz.room ? (lz.room * (lazyMine.get(`${id}>${db}`) ?? 0)) / lz.want : Infinity;
-  };
   const svcProcs = (id: string) => {
     const d = byId.get(id)!.data;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
@@ -423,7 +436,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     const d = byId.get(id)!.data;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
     const { reps, ph } = podsOf(id);
-    const size = poolOf(d);
+    // (HikariCP opens minimumIdle = maximumPoolSize at start, however few threads will ever use them)
+    const size = eagerPool(id) ? (n(d, 'dbPool', 10) > 0 ? n(d, 'dbPool', 10) : Infinity) : poolOf(d);
     return size * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
   };
   // pods that run: Pending ones (no room on their k8s node) serve nothing and hold no connections
@@ -448,7 +462,11 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const poolCallers = new Map<string, string[]>();
   // new connections: Django (CONN_MAX_AGE = 0) and php-fpm connect on every request; Go's database/sql keeps
   // only 2 idle connections per pool and closes the rest as they come back, so busy pods keep reconnecting
-  const connects = new Map<string, { perReq: number; ms: number; inflight: number; db: string }[]>(); // per service
+  // Per service-to-database wire: the share of its queries that open a connection first, how long that takes,
+  // and the share refused because the database has none left for lazy pools ("too many clients"). Both land
+  // on the queries that really go out, not spread over every request.
+  const wires = new Map<string, { p: number; ms: number; refuse: number }>();
+  const connects = new Map<string, { share: number; perReq: number; ms: number; inflight: number; db: string }[]>(); // per service
   const connectRate = new Map<string, number>(); // per database: new connections a second
   for (const x of g.nodes) {
     if (role(x.id) !== 'database' || x.data.managed) continue;
@@ -457,7 +475,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const sharePools = (it: number) => {
     connects.clear();
     connectRate.clear();
+    wires.clear();
     for (const [db, callers] of poolCallers) {
+      const mine: { id: string; p: number; ms: number }[] = [];
       const x = byId.get(db)!;
       let fixed = 0;
       let fixedBusy = 0;
@@ -470,12 +490,21 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // (from the queries it tries to send, so a pool that gets refused still shows what it wanted)
         const busy = link ? (S[id].in * link.calls * (answer + hop.get(link.edges[0])!)) / 1000 : 0;
         const cd = byId.get(id)!.data;
-        if (link && it >= 3 && CONNECT_CPU_MS[String(x.data.kind)] !== undefined && !cd.reuseConns) {
-          const inflight = busy / Math.max(1e-9, svcProcs(id));
-          const perReq = cd.runtime === 'django' || cd.runtime === 'laravel' ? Math.min(1, link.calls) : cd.runtime === 'go' ? link.calls * goChurn(inflight) : 0;
-          if (perReq > 0.01 * link.calls) {
-            connects.set(id, [...(connects.get(id) ?? []), { perReq, ms: CONNECT_RTT * (n(x.data, 'latencyMs', 1) + hop.get(link.edges[0])!), inflight, db }]);
-            connectRate.set(db, (connectRate.get(db) ?? 0) + S[id].in * perReq);
+        if (link) {
+          const ms = CONNECT_RTT * (n(x.data, 'latencyMs', 1) + hop.get(link.edges[0])!);
+          const sentQ = link.edges.reduce((a, eid) => a + (prevFlow[eid] ?? 0), 0); // queries that really went out
+          const size = n(cd, 'dbPool', 10) > 0 ? n(cd, 'dbPool', 10) : Infinity;
+          const inflight = Math.min(size, (sentQ * (answer + hop.get(link.edges[0])!)) / 1000 / Math.max(1e-9, svcProcs(id)));
+          let p = 0;
+          if (it >= 3 && CONNECT_CPU_MS[String(x.data.kind)] !== undefined && !cd.reuseConns) {
+            if (cd.runtime === 'django' || cd.runtime === 'laravel') p = 1 / Math.max(1, link.calls); // before the first query of a request
+            else if (cd.runtime === 'go' && size > 2) p = goChurn(inflight); // (a pool of 2 or less fits in the idle slots)
+          }
+          if (p < 0.01) p = 0;
+          mine.push({ id, p, ms });
+          if (p > 0) {
+            connects.set(id, [...(connects.get(id) ?? []), { share: p, perReq: (sentQ * p) / Math.max(1e-9, S[id].in), ms, inflight, db }]);
+            connectRate.set(db, (connectRate.get(db) ?? 0) + sentQ * p);
           }
         }
         if (eagerPool(id)) {
@@ -492,11 +521,16 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           lazy += mine;
         }
       }
-      // Postgres keeps superuser_reserved_connections (3) out of max_connections on every server
-      const max = Math.max(1, connBudget(x.data) - (x.data.kind === 'postgres' ? 3 * n(x.data, 'shards', 1) : 0));
+      const max = connBudget(x.data);
       poolWant.set(x.id, fixed + lazy);
       poolShare.set(x.id, fixed > max ? max / fixed : 1);
       lazyRoom.set(x.id, { room: Math.max(0, max - fixed), want: lazy, budget: max, idleFixed: Math.max(0, Math.min(fixed, max) - fixedBusy) });
+      // a lazy pool opens a connection when it has none idle; past the room the database refuses it at once
+      const refuse = lazy > Math.max(0, max - fixed) ? 1 - Math.max(0, max - fixed) / lazy : 0;
+      for (const w of mine) {
+        const r = eagerPool(w.id) ? 0 : refuse;
+        if (w.p > 0 || r > 0) for (const eid of dbCallsOf.get(w.id)!.get(db)!.edges) wires.set(eid, { p: w.p, ms: w.ms, refuse: r });
+      }
     }
   };
 
@@ -575,13 +609,24 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       const used = kids.reduce((a, k) => a + k.mb, 0);
       const ram = n(x.data, 'ramGB', 1) * 1024;
       if (used > ram) {
-        // the killer takes the biggest process; a service loses pods one at a time until the rest fit
-        const victim = kids.reduce((a, k) => (k.mb > a.mb ? k : a));
-        const st = S[victim.id];
-        const pods = (scheduled.get(victim.id)?.reps ?? live[victim.id]?.replicas ?? n(byId.get(victim.id)!.data, 'replicas', 1)) + (st.surge ?? 0);
-        const per = st.mem !== undefined && pods > 0 ? victim.mb / pods : Infinity;
-        const k = Number.isFinite(per) ? Math.min(pods, Math.ceil((used - ram) / per - 1e-9)) : 1;
-        hostOom.set(victim.id, { used, ram, host: String(x.data.name), pods: k, all: !Number.isFinite(per) || k >= pods });
+        // the OOM killer scores processes by how much memory each one uses and kills the biggest, then the next,
+        // until the rest fit. Every pod is its own process; a database is one
+        const procs: { id: string; mb: number }[] = [];
+        const podCount = new Map<string, number>();
+        for (const k of kids) {
+          const pods = S[k.id].mem !== undefined ? Math.max(1, (scheduled.get(k.id)?.reps ?? live[k.id]?.replicas ?? n(byId.get(k.id)!.data, 'replicas', 1)) + (S[k.id].surge ?? 0)) : 1;
+          podCount.set(k.id, pods);
+          for (let i = 0; i < Math.min(pods, 1000); i++) procs.push({ id: k.id, mb: k.mb / pods });
+        }
+        procs.sort((a, b) => b.mb - a.mb);
+        const killed = new Map<string, number>();
+        let left = used;
+        for (const p of procs) {
+          if (left <= ram) break;
+          left -= p.mb;
+          killed.set(p.id, (killed.get(p.id) ?? 0) + 1);
+        }
+        for (const [id, k] of killed) hostOom.set(id, { used, ram, host: String(x.data.name), pods: k, all: k >= podCount.get(id)! });
       }
     }
 
@@ -697,7 +742,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // the moment it came back, so judge it by the load it was offered.
         const lamLoad = lamIn > 0 ? lamIn : (offered.get(id) ?? 0);
         if (lamIn > 0) offered.set(id, lamIn);
-        const connMs = (connects.get(id) ?? []).reduce((a, c) => a + c.perReq * c.ms, 0); // handshakes before queries
+        const connMs = (connects.get(id) ?? []).reduce((a, c) => a + c.perReq * c.ms, 0); // handshakes, per request on average
         const holdEst = appMs + n(d, 'waitMs') + connMs + depMs + (onPool ? crypto : 0);
         const hostId = hostOf.get(id);
         const hostCores = hostId ? Math.max(1, Math.ceil(n(byId.get(hostId)!.data, 'vCPU', 16))) : 16;
@@ -715,7 +760,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         let conn: Lanes | undefined;
         const capsBefore = dbCapOf.get(id) ?? new Map<string, number>();
         const capsNow = new Map<string, number>();
-        const tLeft = Math.max(1, n(d, 'timeoutMs', 10000) - (holdEst - depMs)); // time a request has for its calls
+        // time a request has for its calls (handshakes are part of the calls that make them, not of every request)
+        const tLeft = Math.max(1, n(d, 'timeoutMs', 10000) - (holdEst - depMs - connMs));
         for (const [db, x] of dbCallsOf.get(id) ?? []) {
           const users = dbUsers.get(db) ?? new Map<string, PoolUser>();
           dbUsers.set(db, users);
@@ -735,7 +781,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
             continue;
           }
           // sequential queries hold one connection at a time, so busy connections never exceed request slots
-          const conns = Math.min(poolOf(d) * workers * up * (eagerPool(id) ? poolShare.get(db) ?? 1 : 1), lazyCapOf(id, db), d.parallel ? Infinity : slots * up);
+          const conns = Math.min(poolOf(d) * workers * up * (eagerPool(id) ? poolShare.get(db) ?? 1 : 1), d.parallel ? Infinity : slots * up);
           const q = queueOf.get(db);
           // what limits it elsewhere (CPU, its other databases) limits what it can push here
           let want = Math.min(lamLoad, cpuCap0, poolCap);
@@ -779,7 +825,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           // the queries a request gets through before its deadline at that wait: the load the solve assumed
           // (the latency mixtures from the last pass would lag behind and make load and wait swing)
           const sends = perReq(me, rest, solved.w);
-          for (const eid of x.edges) dbSends.set(eid, (sends * (1 - overflow) * calls(byEdge.get(eid)!)) / x.calls);
+          const refused = wires.get(x.edges[0])?.refuse ?? 0; // "too many clients": never reaches the database
+          for (const eid of x.edges) dbSends.set(eid, (sends * (1 - overflow) * (1 - refused) * calls(byEdge.get(eid)!)) / x.calls);
           if (!some) dbCap = Math.min(dbCap, cap);
           const holdMs = holdDb(me, rest, solved.w); // connection time per request
           dbShiftMs += holdMs - holdDb(me, rest, me.w0);
@@ -966,8 +1013,8 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           st.cpuCap = servers * queues;
           if (last) {
             if (ondisk) notes.push(`Hot data ${n(d, 'workingSetGB')} GB does not fit in ${n(d, 'ramGB')} GB RAM: queries hit disk (~4x slower). Add RAM before CPU.`);
-            if ((poolShare.get(id) ?? 1) < 1) notes.push(`Fixed-size pools (HikariCP) want ${fmt(poolWant.get(id)!)} connections, ${fmt(lzr?.budget ?? connBudget(d))} are free under max_connections: put PgBouncer/ProxySQL in front or shrink pools.`);
-            if (lzr && lzr.want > lzr.room + 0.01) notes.push(`Pools need ${fmt(lzr.want, lzr.want < 10 ? 1 : 0)} more connections but only ${fmt(lzr.room)} are left after fixed-size pools and superuser slots: the rest get "too many clients" errors. Put PgBouncer in front or cap the pools.`);
+            if ((poolShare.get(id) ?? 1) < 1) notes.push(`Fixed-size pools (HikariCP) want ${fmt(poolWant.get(id)!)} connections, ${fmt(lzr?.budget ?? connBudget(d))} are free under max_connections: put ${d.kind === 'mysql' ? 'ProxySQL' : 'PgBouncer'} in front or shrink pools.`);
+            if (lzr && lzr.want > lzr.room + 0.01) notes.push(`Pools need ${fmt(lzr.want, lzr.want < 10 ? 1 : 0)} more connections but only ${fmt(lzr.room)} are left after fixed-size pools${d.kind === 'postgres' ? ' and superuser slots' : ''}: the rest get ${d.kind === 'mysql' ? '"Too many connections"' : '"too many clients"'} errors at once. Put ${d.kind === 'mysql' ? 'ProxySQL' : 'PgBouncer'} in front or cap the pools.`);
             if (search) {
               notes.push(`Every search goes to all ${shards} shard(s), one copy of each, and waits for the slowest. Each pays ~${SHARD_MS} ms fixed plus its slice of the data; replicas add search throughput, but every document is indexed again on each of ${1 + R} copies.`);
               const fixed = (shards * SHARD_MS) / (shards * searchMs);
@@ -1013,7 +1060,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       const wait = sMs > 0 ? queueWait(Math.min(admitted, served + 1e-9) / queues, muQ / queues, servers, sMs, cap) : 0;
       // a wait that hit the cap is a saturated queue whatever rho says (keeps its shape from flipping at rho = 1)
       const full = (rho: number, w: number) => (w >= cap - 1e-9 ? Math.max(1, rho) : rho);
-      const baseMs = n(d, 'latencyMs') + (r === 'service' ? n(d, 'waitMs') + (connects.get(id) ?? []).reduce((a, c) => a + c.perReq * c.ms, 0) : 0);
+      const baseMs = n(d, 'latencyMs') + (r === 'service' ? n(d, 'waitMs') : 0); // (handshakes ride on the database wires)
       ownBase.set(id, baseMs);
       queueOf.set(id, { mu: muQ, queues, servers, sMs, wait });
       // mean stall from pauses and throttling, so means match the tracer. A request can be caught by a pause
@@ -1127,7 +1174,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       } else if (r === 'router') {
         // routes by host/path are different backends: one with nothing ready answers 503, it can't be served elsewhere
         if (d.algorithm === 'path') split(served * (1 - n(d, 'cacheHit')), kids);
-        else split(served * (1 - n(d, 'cacheHit')), healthy, d.algorithm === 'least-conn');
+        else split(served * (1 - n(d, 'cacheHit')), routable(String(d.kind), kids, healthy), d.algorithm === 'least-conn');
       } else if (r === 'cache') {
         split(served * (1 - n(d, 'hitRate')), healthy);
       } else if (r === 'queue') {
@@ -1372,8 +1419,13 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const pass = r === 'router' ? 1 - n(d, 'cacheHit') : 1 - n(d, 'hitRate');
         // a proxy gives up on an upstream after its connect timeout (nothing answers on a dead machine) or its
         // read timeout, and answers 504 itself
+        // nginx and ingress-nginx retry the next server of the same upstream after a connect timeout
+        // (proxy_next_upstream); routes by path are different upstreams, so there is nothing to retry on
         const T = r === 'router' ? PROXY_MS[String(d.kind)] : undefined;
-        const onward = branches(kids.map((e) => ({ e, w: sh.get(e.id) ?? 0 }))).map((b) => (T ? { ...b, m: deadline(b.m, silent.has(b.e.target) ? T[0] : T[1]) } : b));
+        const all = branches(kids.map((e) => ({ e, w: sh.get(e.id) ?? 0 })));
+        const answering = all.filter((b) => !silent.has(b.e.target));
+        const retryOn = T && NEXT_UPSTREAM.has(String(d.kind)) && d.algorithm !== 'path' && answering.length ? blend(answering.map((b) => ({ ...b, m: deadline(b.m, T[1]) }))) : undefined;
+        const onward = all.map((b) => (!T ? b : { ...b, m: silent.has(b.e.target) ? (retryOn ? shift(retryOn, T[0]) : deadline(b.m, T[0])) : deadline(b.m, T[1]) }));
         // a leaf answers by itself; with every target down, misses fail
         const miss = !kids.length ? instant : onward.length ? blend(onward) : step(0, 0, 0);
         m = then(me, blend([{ m: instant, w: 1 - pass }, { m: miss, w: pass }]));
@@ -1410,13 +1462,13 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     if (inCycle.includes(x.id)) st.notes.push('Part of a loop: traffic on the edge that closes the loop is ignored.');
     for (const c of connects.get(x.id) ?? []) {
       const db = String(byId.get(c.db)!.data.name);
-      if (x.data.runtime === 'go') st.notes.push(`database/sql keeps only 2 idle connections per pool: with ~${fmt(c.inflight, 1)} queries in flight per pod, ${fmt((c.perReq / (dbCallsOf.get(x.id)?.get(c.db)?.calls ?? 1)) * 100)}% of queries to ${db} open a new connection (+${fmtMs(c.ms)} of handshakes each). Turn on Reuse DB connections (SetMaxIdleConns).`);
+      if (x.data.runtime === 'go') st.notes.push(`database/sql keeps only 2 idle connections per pool: with ~${fmt(c.inflight, 1)} queries in flight per pod, ${fmt(c.share * 100)}% of queries to ${db} open a new connection (+${fmtMs(c.ms)} of handshakes each). Turn on Reuse DB connections (SetMaxIdleConns).`);
       else st.notes.push(`Connects to ${db} on every request (${x.data.runtime === 'django' ? "Django's CONN_MAX_AGE = 0" : 'php-fpm without persistent connections'}): +${fmtMs(c.ms)} of TCP, startup and auth each time, and a new backend on the database. Turn on Reuse DB connections.`);
     }
     if (role(x.id) === 'database' && (connectRate.get(x.id) ?? 0) > 0.5) {
       const rate = connectRate.get(x.id)!;
       const share = (rate * (CONNECT_CPU_MS[String(x.data.kind)] ?? 0)) / 1000 / Math.max(1e-9, st.cpu ?? 0);
-      st.notes.push(`${fmt(rate)} new connections a second: ${x.data.kind === 'postgres' ? 'Postgres forks a backend process for each' : 'MySQL starts a thread and authenticates each'}, ${fmt(share * 100)}% of its CPU. Reuse connections, or put PgBouncer in front.`);
+      st.notes.push(`${fmt(rate)} new connections a second: ${x.data.kind === 'postgres' ? 'Postgres forks a backend process for each' : 'MySQL starts a thread and authenticates each'}, ${fmt(share * 100)}% of its CPU. Reuse connections, or put ${x.data.kind === 'postgres' ? 'PgBouncer' : 'ProxySQL'} in front.`);
     }
     if (down.has(x.id) && role(x.id) !== 'group' && st.in > 0 && notReady(x.id)) st.notes.push('Its node has been NotReady for over 40 s: Kubernetes took its pods out of the Service endpoints, so calls are refused at once. They are evicted after 5 minutes.');
     if (silent.has(x.id) && role(x.id) !== 'group' && st.in > 0) st.notes.push('Its machine is down, so nothing answers (no RST): every caller waits out its own timeout, holding a thread or connection meanwhile. Short connect timeouts and a circuit breaker stop it spreading.');
@@ -1432,7 +1484,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     groups[x.id] = { cpu: groupCpu.get(x.id) ?? 0, cpuCap: n(x.data, 'vCPU'), mem, memCap: n(x.data, 'ramGB') * 1024, contention: contention.get(x.id) ?? 1, down: down.has(x.id) };
   }
   const edgeStats: SimResult['edges'] = {};
-  for (const e of g.edges) edgeStats[e.id] = { rps: edgeFlow[e.id] ?? 0, ok: S[e.target]?.success ?? 1, hopMs: hop.get(e.id) ?? 0 };
+  for (const e of g.edges) edgeStats[e.id] = { rps: edgeFlow[e.id] ?? 0, ok: S[e.target]?.success ?? 1, hopMs: hop.get(e.id) ?? 0, connect: wires.get(e.id) };
   // a cache's onward wire shows the fetches its callers made on a miss
   for (const e of g.edges as (SimEdge & { via?: string })[]) {
     if (!e.via) continue;
