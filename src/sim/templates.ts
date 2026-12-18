@@ -75,6 +75,7 @@ export const TEMPLATES: Template[] = [
         toy('web-users', 'users', 0, 80),
         toy('mobile', 'mobile', 0, 280),
         toy('static-cdn', 'cdn', 300, 80, { cacheHit: 0.9 }),
+        toy('assets', 's3', 650, 80),
         toy('load-balancer', 'alb', 300, 280),
         toy('monolith', 'monolith', 650, 280, { runtime: 'nestjs', replicas: 4, workers: 2, autoscale: true, minReplicas: 4 }),
         toy('redis', 'redis', 1000, 280, { hitRate: 0.8 }),
@@ -83,6 +84,7 @@ export const TEMPLATES: Template[] = [
       edges: [
         edge('web-users', 'static-cdn'),
         edge('mobile', 'static-cdn'),
+        edge('static-cdn', 'assets'),
         edge('web-users', 'load-balancer'),
         edge('mobile', 'load-balancer'),
         edge('load-balancer', 'monolith'),
@@ -101,6 +103,7 @@ export const TEMPLATES: Template[] = [
         toy('users', 'users', 0, 100),
         toy('mobile', 'mobile', 0, 350),
         toy('static-cdn', 'cdn', 260, 100, { cacheHit: 0.9 }),
+        toy('assets', 's3', 0, 600),
         toy('api-gateway', 'apigw-managed', 260, 350),
         box('k8s-cluster', 'k8s-cluster', 520, 0, 600, 830),
         toy('ingress', 'ingress', 40, 350, {}, 'k8s-cluster'),
@@ -121,6 +124,7 @@ export const TEMPLATES: Template[] = [
       ],
       edges: [
         edge('users', 'static-cdn'),
+        edge('static-cdn', 'assets'),
         edge('users', 'api-gateway'),
         edge('mobile', 'api-gateway'),
         edge('api-gateway', 'ingress'),

@@ -91,7 +91,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       return Math.exp(Math.log(mean) - s2 / 2 + Math.sqrt(s2) * normal());
     };
     const pick = (list: SimEdge[]) => {
-      const w = list.map((e) => res.edges[e.id]?.rps ?? 0);
+      const w = list.map((e) => Math.max(0, (res.edges[e.id]?.rps ?? 0) - (res.edges[e.id]?.retried ?? 0))); // first tries only
       const sum = w.reduce((a, b) => a + b, 0);
       if (sum <= 0) return undefined; // nothing flows on (calls = 0, or every target is down)
       let x = r() * sum;
@@ -164,6 +164,14 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       return { parts, total };
     };
 
+    // connections a request's own parallel fetches hold, per service and database: when each comes back
+    const held = new Map<TailParams, Map<string, number[]>>();
+    const lanesHeld = (tp: TailParams, db: string, L: number) => {
+      const m = held.get(tp) ?? new Map<string, number[]>();
+      held.set(tp, m);
+      if (!m.has(db)) m.set(db, Array.from({ length: Math.max(1, L) }, () => -Infinity));
+      return m.get(db)!;
+    };
     // deadline: once a caller has timed out, nothing below it matters for this request. The work cap
     // keeps pathological designs (deep chains, retries at every level) from freezing the page.
     let work = 0;
@@ -215,8 +223,14 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         // a proxy gives up on its upstream after its connect timeout (a dead machine) or read timeout: 504
         const T = kind === 'router' ? PROXY_MS[String(d.kind)] : undefined;
         const lim = T ? Math.min(deadline, t + (res.nodes[e.target]?.silent ? T[0] : T[1])) : deadline;
-        const res2 = visit(e.target, (kind === 'cache' ? connAt(caller, e.target, t, deadline) : t) + half, depth + 1, next, lim);
-        if (!res2.ok && res2.end >= lim) {
+        // a miss fetched by a service with parallel calls takes one of its pool's connections: misses in flight
+        // at once beyond the pool's size wait for one to come back
+        const L = kind === 'cache' && caller ? caller.lanes?.[e.target] : undefined;
+        const free = L !== undefined && L < 1000 ? lanesHeld(caller!, e.target, L) : undefined;
+        const li = free ? free.indexOf(Math.min(...free)) : -1;
+        const res2 = visit(e.target, Math.max(kind === 'cache' ? connAt(caller, e.target, t, deadline) : t, free ? free[li] : -Infinity) + half, depth + 1, next, lim);
+        if (free) free[li] = res2.end + half;
+        if (res2.end > lim || (!res2.ok && res2.end >= lim)) { // late, or nothing answered before the limit
           // nothing answered the connect: nginx and ingress-nginx try another upstream that does answer
           const alt = T && NEXT_UPSTREAM.has(String(d.kind)) && d.algorithm !== 'path' && res.nodes[e.target]?.silent ? pick(kids.filter((k) => !res.nodes[k.target]?.silent)) : undefined;
           if (!alt) return done(lim + half, false, 'upstream timed out (504)');
@@ -305,6 +319,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       break;
     }
     work = 0;
+    held.clear();
     const v = visit(src.id, 0, 0, new Set(), Infinity);
     spent += work;
     return { ...v, cut: work > MAX_HOPS };

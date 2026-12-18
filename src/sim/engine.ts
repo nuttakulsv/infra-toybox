@@ -21,7 +21,7 @@ export type Graph = { nodes: SimNode[]; edges: SimEdge[] };
 export type Strategy = 'recreate' | 'rolling' | 'blue-green' | 'canary';
 export type Deploy = { strategy: Strategy; t: number; badRate: number; rolledBack?: boolean; done?: boolean; stuck?: boolean; batch?: number };
 /** State that changes with the clock: autoscaled replicas, rollouts, queue backlog. */
-export type Live = Record<string, { replicas?: number; pending?: number[]; lowFor?: number; sinceScale?: number; deploy?: Deploy; backlog?: number; backlogs?: Record<string, number>; cold?: number[]; poolThreads?: number; deadFor?: number; failingFor?: number }>;
+export type Live = Record<string, { replicas?: number; pending?: number[]; lowFor?: number; sinceScale?: number; deploy?: Deploy; backlog?: number; backlogs?: Record<string, number>; cold?: number[]; poolThreads?: number; deadFor?: number; hidden?: { left: number; n: number; k: number }[]; redelivering?: number; dlqRate?: number }>;
 
 export type Limit = 'cpu' | 'blocked-loop' | 'concurrency' | 'threads' | 'threadpool' | 'db-pool' | 'max-connections' | 'instances' | 'quota' | 'rate-limit' | 'memory' | 'heap' | 'disk' | 'down' | 'none';
 export type Mood = 'idle' | 'chill' | 'busy' | 'sweaty' | 'fire' | 'dead';
@@ -53,6 +53,8 @@ export type NodeStats = {
   lagBy?: Record<string, number>; // per subscription ('*' = shared work queue)
   dlq?: number;      // msg/s that use up their deliveries and go to the dead-letter queue
   failing?: number;  // share of deliveries that fail
+  delivered?: number; // deliveries a second, redeliveries included
+  hidden?: number;   // SQS: failed messages waiting out their visibility timeout
   backlog?: number;
   newShare?: number; // share of traffic on the new version during a deploy
   surge?: number;    // extra pods alive during a rollout
@@ -100,7 +102,7 @@ export type TailParams = {
 };
 export type GroupStats = { cpu: number; cpuCap: number; mem: number; memCap: number; contention: number; down: boolean };
 export type Totals = { in: number; ok: number; errorRate: number; latency: number; inflight: number; bottleneck?: { id: string; name: string; limit: Limit; util: number } };
-export type SimResult = { nodes: Record<string, NodeStats>; edges: Record<string, { rps: number; ok: number; hopMs: number; connect?: { p: number; ms: number; refuse: number } }>; groups: Record<string, GroupStats>; total: Totals };
+export type SimResult = { nodes: Record<string, NodeStats>; edges: Record<string, { rps: number; ok: number; hopMs: number; connect?: { p: number; ms: number; refuse: number }; retried?: number }>; groups: Record<string, GroupStats>; total: Totals };
 
 const SATURATED_MS = 5000; // what "the queue is full" feels like for nodes without a timeout
 const ITERATIONS = 60;
@@ -494,8 +496,10 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         // (time a query holds its connection: the round trip and the database's own work; queueing in front of
         // a busy database is already in the pool solve, and counting it here makes pools and queue chase)
         const answer = n(x.data, 'latencyMs', 1) + (queueOf.get(db)?.sMs ?? n(x.data, 'queryMs', 0.2));
-        // (from the queries it tries to send, so a pool that gets refused still shows what it wanted)
-        const busy = link ? (S[id].in * link.calls * (answer + hop.get(link.edges[0])!)) / 1000 : 0;
+        // (from the queries it tries to send, retries included, so a pool that gets refused still shows what
+        // it wanted, and a refused query that is retried asks again)
+        const tries = link ? link.edges.reduce((a, eid) => a + (attemptsOf.get(eid) ?? calls(byEdge.get(eid)!)), 0) : 0;
+        const busy = link ? (Math.max(S[id].in * link.calls, S[id].served * tries) * (answer + hop.get(link.edges[0])!)) / 1000 : 0;
         const cd = byId.get(id)!.data;
         if (link) {
           const ms = CONNECT_RTT * (n(x.data, 'latencyMs', 1) + hop.get(link.edges[0])!);
@@ -542,11 +546,16 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   };
 
   // calls from each service to each pooled database, summed over parallel edges
-  const dbCallsOf = new Map<string, Map<string, { calls: number; hop: number; edges: string[] }>>();
+  // (`anyQuery`: the share of requests that make at least one. A fetch on a cache miss is made by requests
+  // that miss at least once in their lookups, which is fewer than the misses on average suggest)
+  const dbCallsOf = new Map<string, Map<string, { calls: number; hop: number; edges: string[]; anyQuery: number }>>();
   for (const e of edges) {
     if (role(e.source) !== 'service' || !isPooledDb(e.target) || calls(e) <= 0) continue;
     const m = dbCallsOf.get(e.source) ?? new Map();
-    const x = m.get(e.target) ?? { calls: 0, hop: hop.get(e.id)!, edges: [] };
+    const x = m.get(e.target) ?? { calls: 0, hop: hop.get(e.id)!, edges: [], anyQuery: 0 };
+    const as = (e as SimEdge & { aside?: { of: string; miss: number; share: number } }).aside;
+    const p = as ? 1 - (1 - Math.min(1, as.miss * as.share)) ** calls(byEdge.get(as.of) ?? e) : Math.min(1, calls(e));
+    x.anyQuery = 1 - (1 - x.anyQuery) * (1 - p);
     x.calls += calls(e);
     x.edges.push(e.id);
     m.set(e.target, x);
@@ -582,6 +591,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
   const contention = new Map<string, number>();
   const groupCpu = new Map<string, number>();
   const edgeFlow: Record<string, number> = {};
+  const retriedOn = new Map<string, number>(); // part of an edge's flow that a proxy sent on after a dead backend
   // per-node scratch kept between passes
   const share = new Map<string, Map<string, number>>(); // router/cache/queue split shares per edge
   const redeliver = new Map<string, number>(); // work queue: share of deliveries that fail, damped
@@ -605,6 +615,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     prevFlow = { ...edgeFlow };
     sharePools(it); // lazy pools hold what the last pass had in flight
     for (const e of edges) edgeFlow[e.id] = 0;
+    retriedOn.clear();
     for (const id of order) {
       if (role(id) === 'source' && !down.has(id)) lam.set(id, n(byId.get(id)!.data, 'rps') * scale);
     }
@@ -827,13 +838,14 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           const cap = capOf(me, rest, solved.w);
           // when only some requests query (cache misses), the pool can't turn the rest away at the door: the
           // ones that query and find it full wait for a connection until they time out, the others never notice
-          const some = Math.min(1, me.reach * Math.min(1, x.calls)) < 0.999;
+          const some = me.reach * x.anyQuery < 0.999;
           const overflow = some && want > cap ? 1 - cap / want : 0;
           capsNow.set(db, some ? Infinity : cap);
           // the queries a request gets through before its deadline at that wait: the load the solve assumed
           // (the latency mixtures from the last pass would lag behind and make load and wait swing)
           const sends = perReq(me, rest, solved.w);
-          const refused = wires.get(x.edges[0])?.refuse ?? 0; // "too many clients": never reaches the database
+          // "too many clients" never reaches the database; a query whose attempts are all refused never does
+          const refused = (wires.get(x.edges[0])?.refuse ?? 0) ** (1 + n(d, 'retries'));
           for (const eid of x.edges) dbSends.set(eid, (sends * (1 - overflow) * (1 - refused) * calls(byEdge.get(eid)!)) / x.calls);
           if (!some) dbCap = Math.min(dbCap, cap);
           const holdMs = holdDb(me, rest, solved.w); // connection time per request
@@ -1183,7 +1195,24 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
       } else if (r === 'router') {
         // routes by host/path are different backends: one with nothing ready answers 503, it can't be served elsewhere
         if (d.algorithm === 'path') split(served * (1 - n(d, 'cacheHit')), kids);
-        else split(served * (1 - n(d, 'cacheHit')), routable(String(d.kind), kids, healthy), d.algorithm === 'least-conn');
+        else {
+          const list = routable(String(d.kind), kids, healthy);
+          split(served * (1 - n(d, 'cacheHit')), list, d.algorithm === 'least-conn');
+          // nginx and ingress-nginx send what found a dead backend on to the next one after the connect
+          // timeout: those backends take that traffic too
+          const dead = list.filter((e) => silent.has(e.target));
+          const alive = list.filter((e) => !silent.has(e.target));
+          if (NEXT_UPSTREAM.has(String(d.kind)) && dead.length && alive.length) {
+            const retried = dead.reduce((a, e) => a + served * (1 - n(d, 'cacheHit')) * (share.get(id)!.get(e.id) ?? 0), 0);
+            const wsum = alive.reduce((a, e) => a + weight(e), 0) || 1;
+            for (const e of alive) {
+              const f = (retried * weight(e)) / wsum;
+              edgeFlow[e.id] += f;
+              retriedOn.set(e.id, (retriedOn.get(e.id) ?? 0) + f);
+              lam.set(e.target, lam.get(e.target)! + f);
+            }
+          }
+        }
       } else if (r === 'cache') {
         split(served * (1 - n(d, 'hitRate')), healthy);
       } else if (r === 'queue') {
@@ -1210,12 +1239,14 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           redeliver.set(key, q);
           return q;
         };
-        // SQS hides a failed message for the visibility timeout (30 s) before it comes back, so once failures
-        // start, the k-th delivery shows up (k-1) × 30 s later and nothing reaches the DLQ for (N-1) × 30 s.
-        // RabbitMQ puts a rejected message back at once, so its deliveries pile up in the same second.
-        const ff = d.kind === 'sqs' ? live[id]?.failingFor : undefined;
-        const Nnow = ff !== undefined && Number.isFinite(N) ? Math.min(N, 1 + Math.floor(ff / VISIBILITY_SEC)) : N;
-        const ampOf = (q: number) => (Nnow <= 1 ? 1 : q >= 1 ? Nnow : Number.isFinite(Nnow) ? (1 - q ** Nnow) / (1 - q) : 1 / (1 - q)); // deliveries per message
+        // SQS hides a failed message for the visibility timeout (30 s) before it comes back. Running live, those
+        // messages are kept by when they come back and how often they were received (see advance): what
+        // comes back this second is delivered again, and a message received maxReceiveCount times goes to the
+        // DLQ when it would come back. RabbitMQ puts a rejected message back at once, so its redeliveries
+        // happen in the same second, as they do in the steady state.
+        const sqs = d.kind === 'sqs' && live[id]?.hidden !== undefined ? live[id] : undefined;
+        const fresh = served + (sqs?.redelivering ?? 0); // new messages, and failed ones visible again
+        const ampOf = (q: number) => (sqs || N <= 1 ? 1 : q >= 1 ? N : Number.isFinite(N) ? (1 - q ** N) / (1 - q) : 1 / (1 - q)); // deliveries per message
         // Kafka hands each partition to one consumer of a group, which works through it in order
         const partitions = d.kind === 'kafka' ? Math.max(1, n(d, 'partitions', 1)) : Infinity;
         const perMsgOf = (e: SimEdge) => Math.max(1e-3, svcInfo.get(e.target)?.holdMs ?? S[e.target].latency);
@@ -1249,7 +1280,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const fair = new Map<string, number>();
         if (!d.fanout && !owned.size) {
           const amp0 = ampOf(qShared);
-          let want = (served + (bl['*'] ?? 0) / DRAIN_SEC) * amp0;
+          let want = (fresh + (bl['*'] ?? 0) / DRAIN_SEC) * amp0;
           const caps = consumers.map((e) => ({ e, cap: pullOf(e, limit / consumers.length).pull })).sort((a, b) => a.cap - b.cap);
           caps.forEach((c, i) => {
             const t = Math.min(c.cap, want / (caps.length - i));
@@ -1262,12 +1293,21 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         let partBound: { cap: number; lat: number } | undefined;
         let lost = 0;
         let finished = 0; // messages per second that leave the queue (done, or dead-lettered)
+        let delivered = 0;
+        // A group member keeps its partitions' backlog: nobody else may read them. The backlog of partitions
+        // that lost their owner (a crashed or removed member) moves with them to the members that get them.
+        const own = owned.size > 0;
+        const owners = new Set(consumers.filter((e) => (owned.get(e.id) ?? 0) > 0).map((e) => e.id));
+        const orphans = own ? Object.keys(bl).filter((k) => !owners.has(k)) : [];
+        const orphan = orphans.reduce((a, k) => a + (bl[k] ?? 0), 0);
+        let orphanDrained = 0;
         // a subscription whose consumers are offline keeps its offset: its messages wait for it
         for (const e of d.fanout ? kids : consumers) {
-          const key = d.fanout ? e.id : '*';
-          const part = d.fanout ? served : served * groupShare(e); // new messages
-          const waiting = d.fanout ? (bl[key] ?? 0) : (bl['*'] ?? 0) * groupShare(e); // messages
-          const q = d.fanout ? failOf([e], `${id}>${e.id}`) : qShared;
+          const key = d.fanout || own ? e.id : '*';
+          const part = d.fanout ? fresh : fresh * groupShare(e); // new messages
+          const mine = d.fanout || own ? (bl[key] ?? 0) : (bl['*'] ?? 0) * groupShare(e);
+          const waiting = own && owners.has(e.id) ? mine + orphan * groupShare(e) : own ? 0 : mine; // messages
+          const q = d.fanout || own ? failOf([e], `${id}>${e.id}`) : qShared;
           const amp = ampOf(q);
           // consumers that pull work run near, not at, 100%
           const perMsg = perMsgOf(e);
@@ -1276,29 +1316,40 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           edgeTake.set(e.id, take);
           if (partCap < S[e.target].capacity * 0.95 && take >= pull - 1e-6 && pull > 0 && part + waiting > 0) partBound = { cap: (partBound?.cap ?? 0) + partCap, lat: perMsg };
           finished += take / amp;
-          if (Number.isFinite(N) && Nnow >= N) dlq += (take / amp) * q ** N;
+          delivered += take;
+          if (Number.isFinite(N) && !sqs) dlq += (take / amp) * q ** N;
           if (q > 0.01 && (!worst || q > worst.q)) worst = { q, name: byId.get(e.target)!.data.name as string, amp };
-          if (stored) lagBy[key] = (lagBy[key] ?? 0) + (fair.size ? 0 : part - take / amp); // in messages: a message is one, however often it is tried
+          // in messages: a message is one, however often it is tried. A member draining backlog takes from
+          // its own and from the orphaned in proportion
+          const net = part - take / amp;
+          if (stored && own && net < 0 && waiting > 0) {
+            lagBy[key] = (lagBy[key] ?? 0) + (net * mine) / waiting;
+            orphanDrained -= (net * (waiting - mine)) / waiting;
+          } else if (stored) lagBy[key] = (lagBy[key] ?? 0) + (fair.size ? 0 : net);
           else if (!fair.size) lost += part - take;
           m.set(e.id, 1);
           edgeFlow[e.id] += take;
           lam.set(e.target, lam.get(e.target)! + take);
         }
+        for (const k of orphans) lagBy[k] = (lagBy[k] ?? 0) - (orphan > 0 ? (orphanDrained * (bl[k] ?? 0)) / orphan : 0);
         if (!d.fanout && !consumers.length) {
-          if (stored) lagBy['*'] = served;
+          if (stored) lagBy['*'] = fresh;
           else lost += served;
         } else if (fair.size) {
-          const left = served - finished; // competing consumers: what none of them took
+          const left = fresh - finished; // competing consumers: what none of them took
           if (stored) lagBy['*'] = left;
           else lost += left;
         }
         share.set(id, m);
         if (last && lost > 0.5) st.notes.push(`Core NATS keeps nothing: ${fmt(lost)} msg/s reach no subscriber (offline or too slow) and are lost. JetStream stores them.`);
-        st.dlq = dlq;
-        st.failing = d.fanout ? (worst?.q ?? 0) : qShared;
+        st.dlq = sqs ? (sqs.dlqRate ?? 0) : dlq;
+        st.failing = d.fanout || own ? (worst?.q ?? 0) : qShared;
+        st.delivered = delivered;
+        const hiddenN = (sqs?.hidden ?? []).reduce((a, c) => a + c.n, 0);
+        if (sqs) st.hidden = hiddenN;
         if (last && worst && d.kind === 'kafka') st.notes.push(`${Math.round(worst.q * 100)}% of ${worst.name}'s records fail: each is retried while its partition waits (${worst.amp.toFixed(1)}x on average)${dlq > 0.05 ? `, then ${fmt(dlq)}/s are skipped or sent to a dead-letter topic` : ''}.`);
         else if (last && worst && !Number.isFinite(N)) st.notes.push(`${Math.round(worst.q * 100)}% of ${worst.name}'s deliveries fail: JetStream redelivers each after AckWait until it works (no dead-letter by default), ${worst.q >= 1 ? 'so nothing ever finishes' : `${(1 / (1 - worst.q)).toFixed(1)}x deliveries per message`}.`);
-        else if (last && worst && d.kind === 'sqs' && Nnow < N) st.notes.push(`${Math.round(worst.q * 100)}% of deliveries fail: each failed message stays hidden for the ${VISIBILITY_SEC} s visibility timeout, then comes back (delivery ${Nnow} of ${N} so far; the dead-letter queue starts filling after ${(N - 1) * VISIBILITY_SEC} s).`);
+        else if (last && sqs && (worst || hiddenN > 0.5)) st.notes.push(`${worst ? `${Math.round(worst.q * 100)}% of deliveries fail. ` : ''}A failed message stays hidden for the ${VISIBILITY_SEC} s visibility timeout, then comes back: ${fmt(hiddenN)} are hidden now${st.dlq > 0.05 ? `, and ${fmt(st.dlq)}/s go to the dead-letter queue after ${N} receives` : ''}.`);
         else if (last && worst && worst.amp > 1.01) st.notes.push(`${Math.round(worst.q * 100)}% of deliveries fail: ${d.kind === 'sqs' ? 'those messages come back after the visibility timeout' : 'a rejected message goes straight back on the queue for the next consumer'}, so each is tried ${worst.amp.toFixed(worst.amp < 1.1 ? 2 : 1)}x on average${dlq > 0.05 ? `, and ${fmt(dlq)}/s end in the dead-letter ${d.kind === 'sqs' ? 'queue' : 'exchange'}` : ''}.`);
         else if (last && worst && !stored) st.notes.push(`${Math.round(worst.q * 100)}% of messages fail at ${worst.name} and are gone: core NATS delivers at most once.`);
         if (last && partBound) st.notes.push(`${fmt(partitions)} partition(s): a consumer group works on at most ${fmt(partitions)} messages at once, ${fmtMs(partBound.lat)} each ⇒ ${fmt(partBound.cap)} msg/s. Add partitions (more consumers than partitions sit idle).`);
@@ -1307,7 +1358,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const lags = Object.values(lagBy);
         st.lagBy = lagBy;
         st.lag = d.fanout ? Math.max(0, ...lags) : lags.reduce((a, b) => a + b, 0);
-        st.backlog = d.fanout ? Math.max(0, ...Object.values(bl)) : (bl['*'] ?? 0);
+        st.backlog = d.fanout ? Math.max(0, ...Object.values(bl)) : Object.values(bl).reduce((a, b) => a + b, 0);
       }
     }
 
@@ -1350,7 +1401,9 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         if (!callsTo.has(id)) {
           const m = new Map<string, { e: SimEdge; k: number; ids: string[] }>();
           for (const e of kids) {
-            const tk = 'aside' in e ? `${e.target}>aside` : e.target; // (fetches on a miss stay apart from direct calls)
+            // (fetches on a miss stay apart from direct calls, and from the misses of another cache)
+            const as = (e as SimEdge & { aside?: { of: string } }).aside;
+            const tk = as ? `${e.target}>aside>${byEdge.get(as.of)?.target}` : e.target;
             const x = m.get(tk);
             if (x && hop.get(x.e.id) === hop.get(e.id)) {
               x.k += calls(e);
@@ -1418,7 +1471,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
         const cacheOf = (e: SimEdge) => byEdge.get(asideOf(e)!.of)!.target;
         const lookups = new Map<string, number>(); // per cache: lookups a request makes
         for (const x of entries) if (!asideOf(x.e)) lookups.set(x.e.target, (lookups.get(x.e.target) ?? 0) + x.k);
-        const onMiss = new Map<string, { m: Mix; w: number }[]>();
+        const onMiss = new Map<string, { m: Mix; w: number; t: string }[]>();
         const missOf = new Map<string, number>();
         for (const x of entries) {
           const as = asideOf(x.e);
@@ -1426,7 +1479,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           const c = cacheOf(x.e);
           const per = x.k / Math.max(1e-9, (lookups.get(c) ?? 0) * as.miss); // calls to this source per miss
           missOf.set(c, as.miss);
-          onMiss.set(c, [...(onMiss.get(c) ?? []), { m: repeat(retry(attemptOf(x.e).a, retries), per / Math.min(1, as.share)), w: Math.min(1, as.share) }]);
+          onMiss.set(c, [...(onMiss.get(c) ?? []), { m: repeat(retry(attemptOf(x.e).a, retries), per / Math.min(1, as.share)), w: Math.min(1, as.share), t: x.e.target }]);
         }
         const lookupMade = new Map<string, number>();
         const lookupPre = new Map<string, Mix>();
@@ -1458,7 +1511,26 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
           } else {
             // parallel queries still need a connection each: more than the pool holds go in waves
             const lanes = lanesOf(id)[e.target] ?? Infinity;
-            if (k > lanes) {
+            // and so do the fetches of misses in flight at once: j misses out of K lookups (binomial), past
+            // the pool's size in waves after the lookups
+            const fl = branch ? Math.min(...branch.map((b) => (isPooledDb(b.t) ? lanesOf(id)[b.t] ?? Infinity : Infinity))) : Infinity;
+            const K = Math.round(k);
+            if (fetch && Number.isFinite(fl) && K > fl && K <= 64) {
+              const mm = missOf.get(e.target)!;
+              const look = fanout(retry(a, retries), K);
+              const parts: { m: Mix; w: number }[] = [];
+              let c = 1; // K choose j
+              for (let j = 0; j <= K; j++) {
+                if (j > 0) c = (c * (K - j + 1)) / j;
+                const w = c * mm ** j * (1 - mm) ** (K - j);
+                if (w < 1e-6) continue;
+                const waves = Math.floor(j / fl);
+                const tail = j - waves * fl;
+                parts.push({ m: then(look, then(repeat(fanout(fetch, fl), waves), tail > 0 ? fanout(fetch, tail) : instant)), w });
+              }
+              made = k * each(work);
+              deps = both(deps, blend(parts));
+            } else if (k > lanes) {
               const waves = Math.floor(k / lanes);
               const wave = fanout(one, lanes);
               const tail = k - waves * lanes;
@@ -1572,7 +1644,7 @@ export function simulate(g0: Graph, opts: { scale?: number; live?: Live } = {}):
     groups[x.id] = { cpu: groupCpu.get(x.id) ?? 0, cpuCap: n(x.data, 'vCPU'), mem, memCap: n(x.data, 'ramGB') * 1024, contention: contention.get(x.id) ?? 1, down: down.has(x.id) };
   }
   const edgeStats: SimResult['edges'] = {};
-  for (const e of g.edges) edgeStats[e.id] = { rps: edgeFlow[e.id] ?? 0, ok: S[e.target]?.success ?? 1, hopMs: hop.get(e.id) ?? 0, connect: wires.get(e.id) };
+  for (const e of g.edges) edgeStats[e.id] = { rps: edgeFlow[e.id] ?? 0, ok: S[e.target]?.success ?? 1, hopMs: hop.get(e.id) ?? 0, connect: wires.get(e.id), retried: retriedOn.get(e.id) };
   // a cache's onward wire shows the fetches its callers made on a miss
   for (const e of g.edges as (SimEdge & { via?: string })[]) {
     if (!e.via) continue;
@@ -1631,7 +1703,28 @@ export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live 
       for (const [k, lag] of Object.entries(st.lagBy ?? {})) bl[k] = Math.max(0, (bl[k] ?? 0) + lag * dt);
       const v = Object.values(bl);
       lv.backlog = d.fanout ? Math.max(0, ...v) : v.reduce((a, b) => a + b, 0);
-      if (d.kind === 'sqs') lv.failingFor = (st.failing ?? 0) > 0.01 ? (lv.failingFor ?? 0) + dt : 0; // how long messages have been failing
+      if (d.kind === 'sqs' && !d.fanout) {
+        // failed deliveries hide for the visibility timeout; when one comes back it is delivered again, or,
+        // received maxReceiveCount times already, moved to the dead-letter queue
+        const N = Math.max(1, Math.round(n(d, 'maxReceives', 1)));
+        const q = st.failing ?? 0;
+        const first = Math.max(0, (st.delivered ?? 0) - (lv.redelivering ?? 0)) * dt;
+        const due = (lv.hidden ?? []).map((c) => ({ ...c, left: c.left - dt }));
+        lv.hidden = due.filter((c) => c.left > 0);
+        let back = 0;
+        let dead = 0;
+        for (const c of due) {
+          if (c.left > 0) continue;
+          if (c.k >= N) dead += c.n;
+          else {
+            back += c.n;
+            if (c.n * q > 1e-6) lv.hidden.push({ left: VISIBILITY_SEC + c.left, n: c.n * q, k: c.k + 1 });
+          }
+        }
+        if (first * q > 1e-6) lv.hidden.push({ left: VISIBILITY_SEC, n: first * q, k: 1 });
+        lv.redelivering = back / dt;
+        lv.dlqRate = dead / dt;
+      }
     }
     if (kind.role !== 'service') continue;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
@@ -1642,12 +1735,13 @@ export function advance(g: Graph, live: Live, res: SimResult, dt: number): Live 
       // (a rolling update with nothing allowed unavailable, the default for one replica, can't start
       // either: it needs room for the surge pod first)
       const dep = lv.deploy;
-      if (dep.strategy === 'rolling' && dep.batch === undefined && !dep.rolledBack) {
+      // (pods already Pending use up maxUnavailable: the rollout may take down only what is left of it)
+      if (dep.strategy === 'rolling' && !(dep.batch! > 0) && !dep.rolledBack) {
         const plan = rollingPlan(reps);
         const got = fitsWith(x.id, lv);
-        dep.batch = Math.min(plan.surge, got ? got.extra : plan.surge) + plan.unavail;
+        dep.batch = got ? Math.min(plan.surge, got.extra) + Math.max(0, plan.unavail - Math.max(0, reps - got.reps)) : plan.surge + plan.unavail;
       }
-      const gated = dep.strategy === 'blue-green' || dep.strategy === 'canary' || (dep.strategy === 'rolling' && rollingPlan(reps).unavail === 0);
+      const gated = dep.strategy === 'blue-green' || dep.strategy === 'canary' || (dep.strategy === 'rolling' && (rollingPlan(reps).unavail === 0 || dep.batch === 0));
       if (!dep.rolledBack && gated) {
         const at = (t: number) => ({ ...dep, t, stuck: false });
         const want = (t: number) => deployPhase(at(t), reps, rt.startupSec).extraPods;
@@ -1748,7 +1842,12 @@ const sources = (g: Graph) => g.nodes.reduce((s, x) => s + (KIND[x.data.kind]?.r
 function scaledOut(g: Graph, live: Live): Live {
   const scaled: Live = structuredClone(live);
   for (const x of g.nodes) if (x.data.autoscale) (scaled[x.id] ??= {}).replicas = n(x.data, 'maxReplicas', 10);
-  for (const id in scaled) delete scaled[id].failingFor; // capacity is the steady state, every redelivery included
+  // capacity is the steady state, every redelivery included
+  for (const id in scaled) {
+    delete scaled[id].hidden;
+    delete scaled[id].redelivering;
+    delete scaled[id].dlqRate;
+  }
   return scaled;
 }
 /** Largest traffic multiplier that still passes `ok`. */

@@ -872,7 +872,7 @@ test('round 12: every cache lookup is a hit or a miss with its own fetch, and co
     for (let t = 0; t < sec; t++) live = advance(g, live, simulate(g, { live }), 1);
     return simulate(g, { live }).nodes.q;
   };
-  assert.ok((q('sqs', 5).dlq ?? 0) < 0.01 && (q('sqs', 130).dlq ?? 0) > 9, 'nothing dead-lettered before 4 × 30 s');
+  assert.ok((q('sqs', 5).dlq ?? 0) < 0.01 && (q('sqs', 140).dlq ?? 0) < 0.01 && (q('sqs', 160).dlq ?? 0) > 9, 'five receives 30 s apart, then the DLQ when it would come back a sixth time');
   assert.ok((q('rabbitmq', 5).dlq ?? 0) > 9);
 });
 
@@ -894,4 +894,53 @@ test('round 12: sync workers run one request each, rollouts and HPA respect what
   // libuv pool threads use the other cores: no "never scales" warning for a crypto-bound Node service
   const node = simulate(graph([['u', 'users', { rps: 55 }], ['api', 'nestjs', { replicas: 1, workers: 1, vCPU: 4, cryptoMs: 65, autoscale: true, minReplicas: 1 }]], [['u', 'api']])).nodes.api;
   assert.ok((node.cpu ?? 0) > 3 && !node.notes.some((x) => /never scales/.test(x)));
+});
+
+test('round 13: retries cannot beat a full database, and misses take what the pool really has', () => {
+  // ten usable connections at 20 ms: about 500 queries a second however often a refused one is retried
+  for (const retries of [0, 3]) {
+    const r = simulate(graph([['u', 'users', { rps: 1000 }], ['api', 'go', { reuseConns: true, retries }], ['db', 'postgres', { maxConnections: 13, latencyMs: 20 }]], [['u', 'api'], ['api', 'db']]));
+    const ok = r.nodes.api.served * r.nodes.api.success;
+    assert.ok(ok < 510 && Math.abs(ok - r.nodes.db.served) < 10, `${ok} successes, ${r.nodes.db.served} queries`);
+  }
+  // two caches in front of one origin miss independently: 0.9 × 0.1 of requests miss neither
+  const two = graph([['u', 'users', { rps: 100 }], ['api', 'go', { timeoutMs: 100 }], ['r', 'redis', { hitRate: 0.9 }], ['m', 'memcached', { hitRate: 0.1 }], ['s3', 's3', { latencyMs: 200 }]], [['u', 'api'], ['api', 'r'], ['api', 'm'], ['r', 's3'], ['m', 's3']]);
+  assert.ok(Math.abs(simulate(two).nodes.api.success - 0.09) < 0.01);
+  // a full pool turns away misses, not the requests that hit all five lookups (0.8^5 of them)
+  const hits = simulate(graph([['u', 'users', { rps: 100 }], ['api', 'go', { replicas: 1, dbPool: 1, parallel: true, timeoutMs: 1000 }], ['c', 'redis', { hitRate: 0.8 }], ['db', 'postgres', { latencyMs: 100 }]], [['u', 'api'], ['api', 'c', 5], ['c', 'db']])).nodes.api;
+  assert.ok(hits.served * hits.success > 32, `${hits.served * hits.success}`);
+  // two misses at once on one connection: 2 × 60 ms is past a 100 ms deadline
+  const g = graph([['u', 'users', { rps: 1 }], ['api', 'go', { replicas: 1, dbPool: 1, parallel: true, timeoutMs: 100 }], ['c', 'redis', { hitRate: 0 }], ['db', 'postgres', { latencyMs: 60 }]], [['u', 'api'], ['api', 'c', 2], ['c', 'db']]);
+  const r = simulate(g);
+  assert.ok(r.nodes.api.success < 0.05 && traceTail(g, r)!.okRate < 0.05);
+});
+
+test('round 13: Kafka members keep their partitions, SQS brings hidden messages back, and proxies pay for their retries', () => {
+  const kg = graph([['u', 'users', { rps: 100 }], ['k', 'kafka', { partitions: 2, fanout: false }], ['a', 'worker', { concurrency: 1, waitMs: 95 }], ['b', 'worker']], [['u', 'k'], ['k', 'a'], ['k', 'b']]);
+  let live: Live = {};
+  for (let t = 0; t < 10; t++) live = advance(kg, live, simulate(kg, { live }), 1);
+  const k = simulate(kg, { live });
+  assert.ok(Math.abs(k.nodes.b.in - 50) < 1 && (k.nodes.k.lag ?? 0) > 35, "the fast member may not read the slow one's partition");
+  // ten seconds of failures, then the payment provider recovers and nothing new arrives: the hidden ones come back
+  const sq = (err: number, rps: number) => graph([['u', 'users', { rps }], ['q', 'sqs', { maxReceives: 5 }], ['w', 'worker'], ['p', 'payment', { errorRate: err, latencyMs: 1 }]], [['u', 'q'], ['q', 'w'], ['w', 'p']]);
+  let ls: Live = {};
+  for (let t = 0; t < 11; t++) ls = advance(sq(t ? 1 : 0, 10), ls, simulate(sq(t ? 1 : 0, 10), { live: ls }), 1);
+  let back = 0;
+  for (let t = 0; t < 60; t++) {
+    const r = simulate(sq(0, 0), { live: ls });
+    back += r.nodes.w.in;
+    ls = advance(sq(0, 0), ls, r, 1);
+  }
+  assert.ok(Math.abs(back - 100) < 5, `${back}`);
+  // ingress retries a dead pod's share on the live one, which has to carry it
+  const ing = simulate(graph([['u', 'users', { rps: 100 }], ['lb', 'ingress', { algorithm: 'round-robin' }], ['h', 'k8s-node', { down: true, vCPU: 8, ramGB: 32 }], ['a', 'go', {}, 'h'], ['b', 'go', { replicas: 1, cpuMs: 15 }]], [['u', 'lb'], ['lb', 'a'], ['lb', 'b']]));
+  assert.ok(Math.abs(ing.nodes.b.in - 100) < 1 && ing.nodes.u.success < 0.8);
+  // the tracer drops an answer that comes after API Gateway's 29 s, even a good one
+  const gw = graph([['u', 'users', { rps: 5 }], ['gw', 'apigw-managed'], ['api', 'go', { waitMs: 40000, timeoutMs: 60000 }]], [['u', 'gw'], ['gw', 'api']]);
+  assert.ok(traceTail(gw, simulate(gw))!.okRate < 0.01);
+  // a Pending pod already uses the one pod a rolling update may take down: nothing can be replaced
+  const rg = graph([['u', 'users', { rps: 20 }], ['n', 'k8s-node', { vCPU: 3, ramGB: 32 }], ['api', 'go', { replicas: 4 }, 'n']], [['u', 'api']]);
+  let lr: Live = { api: { deploy: { strategy: 'rolling', t: 0, badRate: 1 } } };
+  for (let t = 0; t < 8; t++) lr = advance(rg, lr, simulate(rg, { live: lr }), 1);
+  assert.ok(lr.api.deploy?.stuck && lr.api.deploy.t === 0);
 });
