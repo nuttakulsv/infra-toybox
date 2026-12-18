@@ -1,0 +1,16 @@
+.git
+.github
+.agents
+.codex
+.aws
+node_modules
+.next
+out
+coverage
+*.tsbuildinfo
+.env*
+certs
+k8s
+docker-compose.yml
+npm-debug.log*
+.DS_Store

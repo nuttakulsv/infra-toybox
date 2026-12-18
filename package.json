@@ -1,0 +1,34 @@
+{
+  "name": "infra-toybox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Drag-and-drop system architecture simulator: gateways, load balancers, services, databases, Docker and Kubernetes, with live request flow and capacity math.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/**/*.test.ts",
+    "db:migrate": "node scripts/migrate.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "@xyflow/react": "^13.1.0",
+    "next": "^16.5.3",
+    "pg": "^8.23.1",
+    "pg-connection-string": "^2.14.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.1.2"
+  }
+}

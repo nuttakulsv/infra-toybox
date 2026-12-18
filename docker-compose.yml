@@ -1,0 +1,44 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: toybox
+      POSTGRES_DB: toybox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-toybox}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "toybox", "-d", "toybox"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  migrate:
+    image: infra-toybox:local
+    pull_policy: never
+    command: ["node", "scripts/migrate.mjs"]
+    environment:
+      DATABASE_URL: postgresql://toybox:${POSTGRES_PASSWORD:-toybox}@db:5432/toybox
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  app:
+    build: .
+    image: infra-toybox:local
+    pull_policy: build
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://toybox:${POSTGRES_PASSWORD:-toybox}@db:5432/toybox
+    # Only start serving requests after the schema is ready.
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  postgres-data:

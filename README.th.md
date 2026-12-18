@@ -1,0 +1,77 @@
+# infra-toybox
+
+[English](README.md)
+
+สนามเด็กเล่นสำหรับออกแบบ system architecture ลากของมาวางบนจอได้เลย ทั้ง gateway, load balancer, reverse proxy, service, database, cache, queue, Docker host และ node ของ Kubernetes ต่อสายเข้าหากัน แล้วดู request วิ่งผ่านแต่ละจุดจริงๆ
+
+ทำมาเพื่อตอบคำถามที่ปกติในห้องประชุมได้แต่เดากัน
+
+- หลังบ้านเป็น NestJS ถ้าเขียนใหม่ด้วย Go เครื่องเท่าเดิมจะรับ traffic ได้เพิ่มอีกเท่าไหร่
+- ให้ pod ไป 4 vCPU แล้ว ทำไมไม่เร็วขึ้นเลย
+- scale ไป 50 pod แล้ว database เริ่มปฏิเสธ connection เพราะอะไร
+- ใช้ Postgres หรือ MongoDB ดี เพิ่ม read replica หรือเพิ่ม RAM คุ้มกว่ากัน
+- จะ deploy แบบ rolling, blue-green หรือ canary แล้วถ้าเวอร์ชันใหม่พังจะเกิดอะไรขึ้น
+
+![หน้าจอ infra-toybox](docs/screenshot.png)
+
+## ทำอะไรได้บ้าง
+
+- มีของให้หยิบราว 45 ชิ้น ตั้งแต่ client, CDN, WAF, API gateway, Nginx, HAProxy, Envoy, Traefik, Ingress ไปจนถึง service 14 runtime (Go, Rust, NestJS, Express, Bun/Elysia, Spring Boot, .NET, FastAPI, Django, Laravel, Rails, Next.js SSR) รวมทั้ง Postgres, MySQL, MongoDB, Cassandra, DynamoDB, Elasticsearch, Redis, Memcached, Kafka, RabbitMQ, SQS, NATS และ API ภายนอก
+- เอา service ไปวางใน Docker host หรือ K8s node ได้ ของที่อยู่เครื่องเดียวกันจะแย่ง CPU กับ RAM กันจริง และกล่องจะบอกว่าเครื่องเริ่มไม่พอเมื่อไหร่
+- ทุกชิ้นบอก load, latency และอารมณ์ (😊 → 🥵 → 🔥 → 💀) พร้อมบอกว่าอะไรเป็นตัวจำกัด เช่น CPU, thread, DB pool, `max_connections`, memory หรือ rate limit
+- ปุ่ม "How much can it take?" จะเร่ง traffic ขึ้นไปเรื่อยๆ จน error เกิน 1% หรือ latency เกิน 1 วินาที แล้วบอกว่ารับได้กี่ rps ควรวางแผนไว้ที่เท่าไหร่ มี request ค้างอยู่พร้อมกันกี่ตัว และอะไรพังก่อน
+- แปะโค้ด handler ลงไปได้ (TS/JS, Go, Python, Java, PHP, Ruby, C#, Rust) ระบบจะนับจำนวน query, cache, HTTP call จับ N+1, bcrypt ที่บล็อก event loop, sync I/O, regex ที่เสี่ยง ReDoS แล้วเอาตัวเลขไปใส่ให้ service นั้นเลย
+- ลองทำลายระบบเล่นได้ ฆ่า pod, ฆ่า node, ฆ่าทั้ง zone, ปล่อย traffic spike หรือ flash sale, เปิด retry ให้เกิด retry storm, เปิด HPA แล้วดู pod ใหม่ค่อยๆ ขึ้น
+- จำลองการ deploy เวอร์ชันใหม่ได้ 4 แบบ จะให้เวอร์ชันใหม่มีบั๊กด้วยก็ได้ จะเห็น downtime, capacity ที่หายไประหว่าง rollout และ canary ที่ rollback ให้เอง
+- แชร์ดีไซน์เป็นลิงก์ได้ (ต้องมี Postgres) หรือ export/import เป็น JSON งานจะ autosave ไว้ใน browser
+
+มี template ให้เริ่ม 10 แบบ เช่น monolith บน Docker, microservices บน Kubernetes, NestJS เทียบ Go, event-driven ด้วย Kafka, แอป LLM, zone ล่ม, retry storm และ N+1
+
+## เริ่มใช้
+
+```bash
+npm install
+npm run dev          # http://localhost:3000
+```
+
+แค่นี้ก็ใช้ได้แล้ว database ไม่บังคับ ใช้แค่ตอนสร้างลิงก์แชร์
+
+ถ้าจะเปิดแชร์ ให้ตั้ง `DATABASE_URL` ไปที่ Postgres database เปล่าๆ (ดูตัวอย่างใน `.env.example`) แล้วรัน migration
+
+```bash
+cp .env.example .env.local
+node --env-file=.env.local scripts/migrate.mjs
+```
+
+## ส่วน DevOps & Deployment
+
+repo นี้ตั้งใจให้เป็นตัวอย่างการ deploy Next.js แบบครบวงจรที่อ่านตามได้
+
+- `Dockerfile` แบบ multi-stage ใช้ standalone output รันด้วย user ที่ไม่ใช่ root มี HEALTHCHECK
+- `docker-compose.yml` ขึ้น Postgres แล้วรัน migrate ครั้งเดียว ผ่านแล้วค่อยเปิดแอป
+- `scripts/migrate.mjs` รันไฟล์ SQL ใน `db/migrations/` ตามลำดับ ทีละ transaction และล็อกด้วย advisory lock กันสอง pod migrate พร้อมกัน
+- `k8s/` มี Namespace, Job สำหรับ migrate, Deployment ที่มี probe, resource limit และ security context, Service, Ingress, HPA, PodDisruptionBudget และ kustomization
+- `.github/workflows/ci.yml` ตรวจ type, รัน test, build ทุก PR, build image แบบมี cache, smoke test ด้วย compose และ push ขึ้น GHCR เมื่อ merge เข้า main
+
+```bash
+docker compose up --build
+
+cp k8s/secret.example.yaml k8s/secret.yaml   # ใส่ DATABASE_URL จริง (ไฟล์นี้ไม่ถูก commit)
+kubectl apply -k k8s/
+```
+
+จุดที่น่าสังเกตคือ probe ของ Kubernetes เรียก `/api/health?live` ไม่ได้เช็ก database เพราะตัว simulator ทำงานได้โดยไม่ต้องมี database ถ้า database สะดุดแล้ว pod ถูก restart หรือถูกถอดออกจาก Service ทั้งหมด หน้าเว็บจะล่มไปด้วยโดยไม่จำเป็น ส่วน `/api/health` แบบเต็มยังใช้กับ compose, smoke test และ monitoring
+
+pool ของ database ตั้งไว้เล็ก (`DATABASE_POOL_MAX` ค่าเริ่มต้น 5) เพราะทุก replica เปิด pool ของตัวเอง แล้วทั้งหมดต้องแบ่ง `max_connections` ก้อนเดียวกัน ซึ่งเป็นกับดักเดียวกับที่ simulator สอนอยู่
+
+## ตัวเลขมาจากไหน
+
+เป็นโมเดลการไหลแบบ steady state ไม่ใช่ load test จริง traffic ไหลไปตามสาย ส่วน latency กับความสำเร็จไหลย้อนกลับ (คนเรียกต้องรอคนถูกเรียก) สองอย่างนี้ส่งผลต่อกัน เช่น database ช้าทำให้ thread กับ connection ฝั่งต้นทางถูกถือไว้นานขึ้น engine จึงคำนวณวนซ้ำจนนิ่ง
+
+capacity ของ service คือค่าที่น้อยที่สุดของ CPU (Node, Python, Ruby, PHP ใช้ได้ 1 core ต่อ process), จำนวน thread หารด้วยเวลาที่แต่ละ request ถือไว้ (Little's law), DB pool และ memory ส่วนเวลาที่รอในคิวใช้สูตรประมาณของ Sakasegawa (M/M/c)
+
+ค่าตั้งต้นเป็นค่าประมาณแบบระวังไว้ก่อนสำหรับ JSON endpoint เล็กๆ บน cloud vCPU ไม่ใช่ตัวเลข benchmark ให้ใช้ผลลัพธ์เพื่อดูว่า "อะไรพังก่อน และพังราวๆ ตอนไหน" แล้วค่อยปรับตัวเลขให้ตรงกับที่วัดได้จริง ทุกช่องแก้ได้
+
+## License
+
+MIT
