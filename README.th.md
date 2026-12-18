@@ -92,6 +92,8 @@ npx cf hyperdrive create --name infra-toybox --origin-scheme postgresql --origin
 
 Postgres ที่เดโมใช้อยู่มี database ของแอปอื่นอยู่ด้วย user ของแอปเลยถูกจำกัดจำนวน connection และตั้ง statement timeout ไว้ 5 วินาที Hyperdrive เปิด connection ได้ไม่เกิน 5 เส้น และพอตาราง designs ใหญ่ถึง `SHARE_STORAGE_MB` (ค่าเริ่มต้น 100 MB) ก็จะไม่รับเพิ่มแล้ว ระบบที่ให้ใครก็เขียนข้อมูลได้แบบไม่ต้อง login ไม่ควรมีทางทำให้แอปข้างๆ ล่มไปด้วย
 
+เรื่อง rate limit บน Workers ต้องทำเพิ่มอีกนิด เพราะแต่ละ isolate มี memory แยกกัน ถ้าใช้ตัวนับใน memory อย่างเดียว ยิงไปโดน isolate ใหม่ๆ ก็หลบได้ `src/lib/shared-limit.workers.ts` เลยเช็กกับ Rate Limiting binding ก่อน (นาทีละ 10 ครั้งต่อคน ตั้งไว้ใน `cloudflare.config.ts`) ซึ่งทุก isolate ใน location เดียวกันใช้ตัวนับร่วมกัน IPv6 นับรวมทั้ง /64 เพราะคนคนเดียวมักถือ address ทั้งก้อน ตัวนับนี้ sync แบบ eventually consistent ถ้ายิงรัวๆ อาจหลุดไปได้อีกนิด ตรงนั้นมีเพดานพื้นที่ช่วยกันไว้อีกชั้น
+
 จุดที่น่าสังเกตคือ probe ของ Kubernetes เรียก `/api/health?live` ไม่ได้เช็ก database เพราะตัว simulator ทำงานได้โดยไม่ต้องมี database ถ้า database สะดุดแล้ว pod ถูก restart หรือถูกถอดออกจาก Service ทั้งหมด หน้าเว็บจะล่มไปด้วยโดยไม่จำเป็น ส่วน `/api/health` แบบเต็มยังใช้กับ compose, smoke test และ monitoring
 
 pool ของ database ตั้งไว้เล็ก (`DATABASE_POOL_MAX` ค่าเริ่มต้น 5) เพราะทุก replica เปิด pool ของตัวเอง แล้วทั้งหมดต้องแบ่ง `max_connections` ก้อนเดียวกัน ซึ่งเป็นกับดักเดียวกับที่ simulator สอนอยู่

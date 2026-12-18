@@ -18,6 +18,8 @@ export default defineConfig({
       HYPERDRIVE: bindings.hyperdrive({ id: "a649d12e70374da0b5c3f8c2dcfc8055" }),
       // the client address comes from CF-Connecting-IP, which Cloudflare sets and clients can't fake
       TRUST_PROXY: bindings.text("cloudflare"),
+      // 10 saves a minute per client (IPv6 counted per /64), shared by every isolate in a location
+      SHARE_LIMIT: bindings.rateLimit({ namespace: "1001", simple: { limit: 10, period: 60 } }),
     },
   }),
 });

@@ -58,7 +58,7 @@ The repo is also a small, complete example of shipping a Next.js app. Everything
 | Cloudflare Workers | `vite.config.ts`, `cloudflare.config.ts` | The same app built with [vinext](https://github.com/cloudflare/vinext) (the Next.js API on Vite) and deployed as a Worker. No code changes; the Docker image still uses Next's own standalone build. |
 | CI/CD | `.github/workflows/ci.yml` | Typecheck, tests, the Next and Worker builds on every PR; image build with layer cache; a compose smoke test; pushes to GHCR on `main`. |
 | Health | `src/app/api/health/route.ts` | `/api/health` checks the database, `/api/health?live` only checks the process. |
-| Share API | `src/app/api/designs/`, `src/sim/design.ts` | Anonymous writes, so: body size capped while streaming, designs checked against an allowlist (server and browser), per-IP limit keyed on an address the proxy sets (`X-Real-IP` or `CF-Connecting-IP`), a total storage cap, and a database login that can only read and insert. Plus body-size and rate limits on the Ingress. |
+| Share API | `src/app/api/designs/`, `src/sim/design.ts` | Anonymous writes, so: body size capped while streaming, designs checked against an allowlist (server and browser), per-client limit keyed on an address the proxy sets (`X-Real-IP` or `CF-Connecting-IP`, IPv6 counted per /64) and shared across instances (Ingress limit on k8s, the Rate Limiting binding on Workers), a total storage cap, and a database login that can only read and insert. Plus body-size and rate limits on the Ingress. |
 
 ```bash
 docker compose up --build                 # app on :3000 with its own Postgres
@@ -95,6 +95,8 @@ npx cf hyperdrive create --name infra-toybox --origin-scheme postgresql --origin
 Put the Hyperdrive id in `cloudflare.config.ts` and deploy. Without it the Worker still runs; Share is just turned off.
 
 The live demo's Postgres server also hosts other apps' databases. That is why the app login has a connection limit and a 5 s statement timeout, why Hyperdrive may open at most 5 connections, and why saves stop once the designs table reaches `SHARE_STORAGE_MB` (100 MB by default). Anonymous writes on a shared server should never be able to take the neighbours down.
+
+Rate limits on Workers need one more thing. Every isolate has its own memory, so the in-memory limiter alone can be dodged by landing on fresh isolates. `src/lib/shared-limit.workers.ts` asks the Rate Limiting binding first (10 saves a minute per client, configured in `cloudflare.config.ts`), which the isolates in a Cloudflare location share. It is eventually consistent, so a fast burst can slip a few extra through, and that is what the storage cap is for.
 
 One choice worth pointing out: the Kubernetes probes use `/api/health?live`, not the database check. The simulator works without the database, so a database hiccup shouldn't restart every pod or pull them all out of the Service. The full check is still there for compose, smoke tests and monitoring.
 

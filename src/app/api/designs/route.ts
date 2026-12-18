@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { db } from '@/lib/db';
-import { limiter } from '@/lib/ratelimit';
+import { ipKey, limiter } from '@/lib/ratelimit';
+import { sharedLimit } from '@/lib/shared-limit';
 import { sanitizeDesign } from '@/sim/design';
 
 const MAX_BYTES = 512 * 1024;
@@ -11,6 +12,9 @@ const ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 // Exposed directly, a client can send any value, so without TRUST_PROXY everyone shares one bucket.
 // The first XFF hop is never trusted.
 function clientIp(req: Request): string {
+  return ipKey(rawClientIp(req));
+}
+function rawClientIp(req: Request): string {
   const trust = process.env.TRUST_PROXY;
   if (trust === 'cloudflare') return req.headers.get('cf-connecting-ip') ?? 'everyone';
   if (trust !== '1') return 'everyone';
@@ -49,7 +53,8 @@ export async function POST(req: Request) {
   const pool = db();
   if (!pool) return Response.json({ error: 'Sharing is off: no DATABASE_URL configured.' }, { status: 503 });
   // per client first, so a refused client never spends the shared budget
-  if (!allow([[clientIp(req), 20], ['*global*', 300]])) return Response.json({ error: 'Too many saves, try again in a minute.' }, { status: 429 });
+  const ip = clientIp(req);
+  if (!(await sharedLimit(ip)) || !allow([[ip, 20], ['*global*', 300]])) return Response.json({ error: 'Too many saves, try again in a minute.' }, { status: 429 });
 
   const text = await readCapped(req, MAX_BYTES);
   if (text === null) return Response.json({ error: 'Design too large.' }, { status: 413 });
