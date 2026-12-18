@@ -264,7 +264,7 @@ export function fanout(m: Mix, k: number): Mix {
     const pts = new Set<number>();
     for (const c of m) {
       pts.add(c.f);
-      pts.add(c.f - 1e-9);
+      pts.add(c.f - Math.max(1e-9, Math.abs(c.f) * 1e-12)); // just before a jump, even at 2e7 ms
       if (c.v > 0) for (let x = 0.05; x < reach; x *= 1.25) pts.add(c.f + c.v * x);
     }
     const grid = [...pts].sort((a, b) => a - b);
@@ -275,7 +275,9 @@ export function fanout(m: Mix, k: number): Mix {
     // given that something failed: (F^n - P(all ok)·F_ok^n) / (1 - P(all ok))
     let run = 0;
     const Gbad = allOk < 1 - EPS ? Gall.map((x, i) => (run = Math.max(run, Math.min(1, Math.max(0, (x - (good.length ? allOk * Gok[i] : 0)) / (1 - allOk)))))) : [];
-    return reduce([...(good.length && allOk > EPS ? fromCdf(grid, Gok, true, allOk) : []), ...(Gbad.length ? fromCdf(grid, Gbad, false, 1 - allOk) : [])]);
+    const res = reduce([...(good.length && allOk > EPS ? fromCdf(grid, Gok, true, allOk) : []), ...(Gbad.length ? fromCdf(grid, Gbad, false, 1 - allOk) : [])]);
+    // the grid missed everything (it can't, but if it did, the slowest of n is no faster than one)
+    return total(res) > 0.5 ? res : m;
   };
   if (frac < EPS) return at(whole);
   return blend([{ m: at(whole), w: 1 - frac }, { m: at(whole + 1), w: frac }]);
@@ -297,10 +299,12 @@ export function deadline(m: Mix, T: number): Mix {
       const p = c.p * (1 - q);
       if (q < 1e-3) out.push({ p, f: c.f, v: c.v, ok: c.ok }); // hardly touched: keep the shape
       else {
-        // the in-time part of an exponential cut at D: two points at mean ± sd keep both moments
+        // the in-time part of an exponential cut at D, as a shifted exponential with its mean and spread.
+        // Points would be exact on two moments but turn every later deadline into a cliff; this leaks a
+        // little past D (at most ~6% of it, when the cut is deep) and moves smoothly.
         const mean = c.v - (D * q) / (1 - q);
-        const sd = Math.sqrt(Math.max(0, c.v * c.v - (D * D * q) / (1 - q) ** 2));
-        out.push({ p: p / 2, f: c.f + Math.max(0, mean - sd), v: 0, ok: c.ok }, { p: p / 2, f: c.f + Math.min(D, mean + sd), v: 0, ok: c.ok });
+        const sd = Math.min(mean, Math.sqrt(Math.max(0, c.v * c.v - (D * D * q) / (1 - q) ** 2)));
+        out.push({ p, f: c.f + mean - sd, v: sd, ok: c.ok });
       }
     }
     if (q > EPS) out.push({ p: c.p * q, f: T, v: 0, ok: false });

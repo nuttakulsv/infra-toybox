@@ -202,22 +202,26 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       };
       let ok = true;
       if (d.parallel) {
-        let end = t;
+        // every call at once, except that each query needs a connection: queries to one database share
+        // its pool (whichever wire they come from) and run in waves of what the pool holds
+        const queues = new Map<string, SimEdge[]>();
+        let room = MAX_HOPS - work; // never line up more calls than the work cap lets run
         for (const e of kids) {
-          // each query needs its own connection: more than the pool holds run in waves
-          const target = byId.get(e.target)!;
-          const lanes = role(e.target) === 'database' && !target.data.managed ? Math.max(1, num(d.dbPool, 10)) : Infinity;
-          let left = count(e);
+          const list = queues.get(e.target) ?? [];
+          for (let k = count(e); k > 0 && room > 0; k--, room--) list.push(e);
+          queues.set(e.target, list);
+        }
+        let end = t;
+        for (const [target, list] of queues) {
+          const lanes = tp.lanes?.[target] ?? Infinity;
           let tw = t;
-          while (left > 0 && tw < until && work <= MAX_HOPS) {
-            const wave = Math.min(lanes, left);
+          for (let i = 0; i < list.length && tw < until && work <= MAX_HOPS; i += lanes) {
             let we = tw;
-            for (let j = 0; j < wave && work <= MAX_HOPS; j++) {
-              const c = call(e, tw);
+            for (let j = i; j < Math.min(list.length, i + lanes) && work <= MAX_HOPS; j++) {
+              const c = call(list[j], tw);
               we = Math.max(we, c.end);
               ok &&= c.ok;
             }
-            left -= wave;
             tw = we;
           }
           end = Math.max(end, tw);

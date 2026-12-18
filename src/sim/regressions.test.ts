@@ -296,3 +296,79 @@ test('a Kafka consumer group that is offline keeps its messages', () => {
   assert.ok(Math.abs((live.k.backlogs?.e2 ?? 0) - 1000) < 20, `offline group is ${live.k.backlogs?.e2} behind`);
   assert.ok((live.k.backlogs?.e1 ?? 0) < 1, 'the online group keeps up');
 });
+
+// ---- round 5 ----
+
+const pg = { vCPU: 1, queryMs: 1, latencyMs: 1, readRatio: 1 };
+
+test('a service restarting all its pods takes no connections and breaks nothing else', () => {
+  const g = graph([['u', 'users', { rps: 1000 }], ['a', 'rust', { replicas: 1, vCPU: 4, dbPool: 10 }], ['b', 'go'], ['db', 'postgres', pg]], [['u', 'a'], ['a', 'db'], ['b', 'db']]);
+  const before = simulate(g);
+  const during = simulate(g, { live: { b: { deploy: { strategy: 'recreate', t: 1, badRate: 0 } } } });
+  assert.ok(Number.isFinite(during.nodes.b.cpu ?? 0));
+  assert.ok(Math.abs(during.nodes.a.capacity - before.nodes.a.capacity) < 1, `${before.nodes.a.capacity} -> ${during.nodes.a.capacity}`);
+});
+
+test('two calls in a row are two calls, not "one or three"', () => {
+  for (const [ms, ok] of [[60, 0], [40, 1]]) {
+    const g = graph([['u', 'users', { rps: 10 }], ['app', 'rust', { timeoutMs: 100 }], ['x', 'payment', { latencyMs: ms, errorRate: 0, rateLimit: 0 }]], [['u', 'app'], ['app', 'x', 2]]);
+    assert.ok(Math.abs(1 - simulate(g).total.errorRate - ok) < 0.02, `${ms} ms`);
+  }
+});
+
+test('the first failure ends a long row of calls', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['app', 'rust', { timeoutMs: 1000 }], ['x', 'payment', { latencyMs: 1, errorRate: 1, rateLimit: 0 }]], [['u', 'app'], ['app', 'x', 1000]]);
+  assert.ok(Math.abs(simulate(g).edges.e1.rps - 10) < 0.5);
+});
+
+test('queries share a pool cut down by max_connections, whichever wire they use', () => {
+  const big = graph([['u', 'users', { rps: 1 }], ['app', 'rust', { parallel: true, dbPool: 200, timeoutMs: 100 }], ['db', 'postgres', { latencyMs: 60, queryMs: 0.01 }]], [['u', 'app'], ['app', 'db', 101]]);
+  assert.ok(simulate(big).total.errorRate > 0.95, '101 queries over 100 connections take two waves');
+  const split = graph([['u', 'users', { rps: 1 }], ['app', 'rust', { parallel: true, dbPool: 2, timeoutMs: 100 }], ['db', 'postgres', { latencyMs: 60, queryMs: 0.01 }]], [['u', 'app'], ['app', 'db', 2], ['app', 'db', 1]]);
+  const r = simulate(split);
+  assert.ok(r.total.errorRate > 0.95);
+  assert.ok(traceTail(split, r)!.okRate < 0.05);
+});
+
+test('a database overloaded by doomed requests settles where fluid and tracer agree', () => {
+  const g = graph([['u', 'users', { rps: 150 }], ['app', 'rust', { replicas: 1, vCPU: 4, dbPool: 50, timeoutMs: 100 }], ['db', 'postgres', pg]], [['u', 'app'], ['app', 'db', 11]]);
+  const r = simulate(g);
+  assert.ok(r.nodes.db.in > 800 && r.nodes.db.in <= 1000, `db busy with partial requests: ${r.nodes.db.in}`);
+  assert.ok(Math.abs(1 - r.total.errorRate - traceTail(g, r)!.okRate) < 0.06);
+});
+
+test('a service held back by another database does not crowd a shared one', () => {
+  const g = graph(
+    [['ua', 'users', { rps: 700 }], ['ub', 'users', { rps: 1000 }], ['a', 'rust', { replicas: 1, vCPU: 4, dbPool: 10 }], ['b', 'rust', { replicas: 1, vCPU: 4, dbPool: 10, parallel: true }], ['db', 'postgres', pg], ['db2', 'postgres', { ...pg, latencyMs: 1000 }]],
+    [['ua', 'a'], ['ub', 'b'], ['a', 'db'], ['b', 'db'], ['b', 'db2']],
+  );
+  assert.ok(simulate(g).nodes.a.served > 690);
+});
+
+test('a down service holds no connections', () => {
+  const g = graph([['u', 'users', { rps: 50 }], ['a', 'rust', { replicas: 1, dbPool: 10 }], ['dead', 'rust', { replicas: 10, dbPool: 10, down: true }], ['db', 'postgres', { maxConnections: 10, latencyMs: 100, queryMs: 0.1, readRatio: 1 }]], [['u', 'a'], ['a', 'db'], ['dead', 'db']]);
+  assert.ok(simulate(g).nodes.a.capacity > 90);
+});
+
+test('hundreds of services on shared databases stay fast', () => {
+  const spec: [string, string, Record<string, Value>?][] = [['u', 'users', { rps: 10 }]];
+  const links: [string, string, number?][] = [];
+  for (let k = 0; k < 4; k++) spec.push([`db${k}`, 'postgres', pg]);
+  for (let i = 0; i < 400; i++) {
+    spec.push([`s${i}`, 'rust', { replicas: 1, parallel: true }]);
+    links.push(['u', `s${i}`]);
+    for (let k = 0; k < 4; k++) links.push([`s${i}`, `db${k}`]);
+  }
+  const g = graph(spec, links.slice(0, 2000));
+  const t0 = performance.now();
+  simulate(g);
+  assert.ok(performance.now() - t0 < 1500, `${performance.now() - t0} ms`);
+});
+
+test('an upstream deadline over a slow parallel fan-out: fluid and tracer agree', () => {
+  for (const to of [200, 300]) {
+    const g = graph([['u', 'users', { rps: 1 }], ['a', 'rust', { parallel: true, timeoutMs: 100 }], ['b', 'rust', { vCPU: 8, cpuMs: 65, timeoutMs: to }]], [['u', 'a'], ['a', 'b', 4]]);
+    const r = simulate(g);
+    assert.ok(Math.abs(1 - r.total.errorRate - traceTail(g, r)!.okRate) < 0.07, `B timeout ${to}`);
+  }
+});

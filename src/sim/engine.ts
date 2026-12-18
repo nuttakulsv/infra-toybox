@@ -85,6 +85,7 @@ export type TailParams = {
   fail: number;     // chance this node itself fails a request (overload, 429, errors, bad deploy)
   timeoutMs?: number;
   resumes?: number; // times a request wakes up here (start + each call it makes)
+  lanes?: Record<string, number>; // connections one process can use per pooled database (parallel queries run in waves)
 };
 export type GroupStats = { cpu: number; cpuCap: number; mem: number; memCap: number; contention: number; down: boolean };
 export type Totals = { in: number; ok: number; errorRate: number; latency: number; inflight: number; bottleneck?: { id: string; name: string; limit: Limit; util: number } };
@@ -226,6 +227,13 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
     return [...m.values()].map((x) => ({ m: edgeMix(x.e), w: x.w }));
   };
   const isPooledDb = (id: string) => role(id) === 'database' && !byId.get(id)!.data.managed;
+  // connections one process of a service can use on each pooled database: its pool, cut down to its share
+  // when all pools together want more than max_connections
+  const lanesOf = (id: string): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const db of dbCallsOf.get(id)?.keys() ?? []) out[db] = Math.max(1, Math.floor(n(byId.get(id)!.data, 'dbPool', 10) * (poolShare.get(db) ?? 1)));
+    return out;
+  };
   // load a crashed service would get if its callers had not given up on it (keeps crash state from flapping)
   const offered = new Map<string, number>();
 
@@ -250,11 +258,14 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
   const forwardEdges = (id: string) => fwd.get(id)!;
 
   // connection budget: if pools together want more than max_connections, each gets a share
+  // (only pods that are running hold connections: a down service or a recreate in progress holds none)
   const svcPoolSlots = (id: string) => {
+    if (down.has(id)) return 0;
     const d = byId.get(id)!.data;
     const rt = RUNTIMES[d.runtime as string] ?? RUNTIMES.go;
     const reps = live[id]?.replicas ?? n(d, 'replicas', 1);
-    return n(d, 'dbPool', 10) * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * reps;
+    const ph = deployPhase(live[id]?.deploy, reps, rt.startupSec);
+    return n(d, 'dbPool', 10) * (rt.allCores ? 1 : Math.max(1, n(d, 'workers', 1))) * (reps * ph.avail + ph.extraPods);
   };
   const poolShare = new Map<string, number>();
   const poolWant = new Map<string, number>();
@@ -284,8 +295,16 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
   // every service using a pooled database: its connections, calls and how much it would like to send
   // what a service would push at a given database wait: its own limits, and request slots held longer as
   // the wait grows (hold = slot time at the wait `w0` it was measured at)
-  type PoolUser = { conns: number; calls: number; hop: number; want: number; slots: number; hold: number; w0: number; edges: string[] };
-  const pushes = (u: PoolUser, w: number) => Math.min(u.want, (u.slots * 1000) / Math.max(0.1, u.hold + u.calls * (w - u.w0)));
+  type PoolUser = { conns: number; calls: number; hop: number; want: number; slots: number; hold: number; w0: number; tLeft: number; edges: string[] };
+  // At database wait w (rest = its answer time without queueing): a request makes its queries until its
+  // deadline, holding a connection for each one, and holds its slot that much longer than at wait w0.
+  const perReq = (u: PoolUser, rest: number, w: number) => Math.min(u.calls, u.tLeft / Math.max(0.1, rest + u.hop + w));
+  const holdDb = (u: PoolUser, rest: number, w: number) => perReq(u, rest, w) * Math.max(0.1, rest + u.hop + w);
+  const capOf = (u: PoolUser, rest: number, w: number) => (u.conns * 1000) / Math.max(1e-9, holdDb(u, rest, w));
+  const pushes = (u: PoolUser, rest: number, w: number) => Math.min(u.want, (u.slots * 1000) / Math.max(0.1, u.hold + holdDb(u, rest, w) - holdDb(u, rest, u.w0)));
+  const dbWait = new Map<string, { it: number; w: number }>(); // the database wait solved this pass
+  const dbCapOf = new Map<string, Map<string, number>>(); // service -> database -> what its pool allows, last pass
+  const dbSends = new Map<string, number>(); // queries per served request on a pooled-database wire, at the solved wait
   const dbUsers = new Map<string, Map<string, PoolUser>>();
   const queueOf = new Map<string, { mu: number; queues: number; servers: number; sMs: number; wait: number }>();
   let prevFlow: Record<string, number> = {};
@@ -299,6 +318,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
   // per-node scratch kept between passes
   const share = new Map<string, Map<string, number>>(); // router/cache/queue split shares per edge
   const ownMs = new Map<string, number>();
+  const workShape = new Map<string, { sMs: number; cv: number }>(); // service time and its variability
   const svcInfo = new Map<string, { sMs: number; holdMs: number; timeoutMs: number; newShare: number; badRate: number }>();
   const tailExtra = new Map<string, { cold?: TailParams['cold']; pool?: { svcMs: number; c: number; share: number }; conn?: { c: number; holdMs: number; share: number } }>();
   const queuesOf = new Map<string, { c: number; rho: number; wait: number }[]>(); // every queue in a node's own time
@@ -421,46 +441,68 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         let dbCap = Infinity;
         let dbShiftMs = 0; // how much longer (or shorter) queries take at the solved database wait than last pass
         let conn: { c: number; holdMs: number; share: number } | undefined;
+        const capsBefore = dbCapOf.get(id) ?? new Map<string, number>();
+        const capsNow = new Map<string, number>();
+        const tLeft = Math.max(1, n(d, 'timeoutMs', 10000) - (holdEst - depMs)); // time a request has for its calls
         for (const [db, x] of dbCallsOf.get(id) ?? []) {
+          const users = dbUsers.get(db) ?? new Map<string, PoolUser>();
+          dbUsers.set(db, users);
+          if (up <= 0 || down.has(id)) {
+            // nothing running (down, or every pod restarting): no connections and no queries
+            users.delete(id);
+            capsNow.set(db, 0);
+            for (const eid of x.edges) dbSends.set(eid, 0);
+            dbCap = 0;
+            continue;
+          }
           // sequential queries hold one connection at a time, so busy connections never exceed request slots
           const conns = Math.min(n(d, 'dbPool', 10) * workers * up * (poolShare.get(db) ?? 1), d.parallel ? Infinity : slots * up);
           const q = queueOf.get(db);
-          // queries actually sent per request: retries add some, a request already past its deadline sends none
-          const sends = Math.max(1e-9, x.edges.reduce((a, eid) => a + (attemptsOf.get(eid) ?? calls(byEdge.get(eid)!)), 0));
-          const holdMs = sends * Math.max(0.1, S[db].latency + x.hop); // connection time per request right now
-          if (up > 0 && (!conn || conns / holdMs < (conn.c * up) / conn.holdMs)) conn = { c: conns / up, holdMs, share: 1 / up };
-          const users = dbUsers.get(db) ?? new Map<string, PoolUser>();
-          dbUsers.set(db, users);
-          const want = down.has(id) ? 0 : Math.min(lamLoad, cpuCap0, poolCap);
-          const me: PoolUser = { conns, calls: sends, hop: x.hop, want, slots: slots * up, hold: holdEst, w0: q?.wait ?? 0, edges: x.edges };
+          // what limits it elsewhere (CPU, its other databases) limits what it can push here
+          let want = Math.min(lamLoad, cpuCap0, poolCap);
+          for (const [other, cap] of capsBefore) if (other !== db) want = Math.min(want, cap);
+          const me: PoolUser = { conns, calls: x.calls, hop: x.hop, want, slots: slots * up, hold: holdEst, w0: q?.wait ?? 0, tLeft, edges: x.edges };
           users.set(id, me);
-          // Every pool on this database pushes against the same queue: solve them together, or each one
-          // chases the others' last move and they never settle. Traffic from elsewhere is taken as given.
-          const pools = [...users.values()];
           const rest = Math.max(0, S[db].latency - (q?.wait ?? 0)); // the database's answer time without queueing
-          const pooledIn = pools.reduce((a, u) => a + u.edges.reduce((b, eid) => b + (prevFlow[eid] ?? 0), 0), 0);
-          const other = Math.max(0, S[db].in - pooledIn);
-          const waitAt = (load: number) => (q && q.sMs > 0 ? queueWait(load / q.queues, q.mu / q.queues, q.servers, q.sMs, SATURATED_MS) : 0);
-          const capOf = (u: PoolUser, w: number) => (u.conns * 1000) / (u.calls * Math.max(0.1, rest + u.hop + w));
-          const sent = (load: number) => {
-            const w = waitAt(load);
-            return other + pools.reduce((a, u) => a + u.calls * Math.min(pushes(u, w), capOf(u, w)), 0);
-          };
-          // sent() falls as the load rises, so there is one crossing below sent(0)
-          let lo = 0;
-          let hi = sent(0);
-          for (let k = 0; k < 40; k++) {
-            const mid = (lo + hi) / 2;
-            if (sent(mid) >= mid) lo = mid;
-            else hi = mid;
+          // Every pool on this database pushes against the same queue: solve them together, once a pass (with
+          // what each wanted when last seen), or each one chases the others' last move and they never settle.
+          let solved = dbWait.get(db);
+          if (!solved || solved.it !== it) {
+            const pools = [...users.values()];
+            const pooledIn = pools.reduce((a, u) => a + u.edges.reduce((b, eid) => b + (prevFlow[eid] ?? 0), 0), 0);
+            const other = Math.max(0, S[db].in - pooledIn); // traffic from elsewhere, taken as given
+            const waitAt = (load: number) => (q && q.sMs > 0 ? queueWait(load / q.queues, q.mu / q.queues, q.servers, q.sMs, SATURATED_MS) : 0);
+            const sent = (load: number) => {
+              const w = waitAt(load);
+              return other + pools.reduce((a, u) => a + perReq(u, rest, w) * Math.min(pushes(u, rest, w), capOf(u, rest, w)), 0);
+            };
+            // sent() falls as the load rises, so there is one crossing below sent(0)
+            let lo = 0;
+            let hi = sent(0);
+            for (let k = 0; k < 40; k++) {
+              const mid = (lo + hi) / 2;
+              if (sent(mid) >= mid) lo = mid;
+              else hi = mid;
+            }
+            solved = { it, w: waitAt(lo) };
+            dbWait.set(db, solved);
           }
-          const w = waitAt(lo);
-          dbCap = Math.min(dbCap, capOf(me, w));
-          dbShiftMs += sends * (w - me.w0);
+          const cap = capOf(me, rest, solved.w);
+          capsNow.set(db, cap);
+          // the queries a request gets through before its deadline at that wait: the load the solve assumed
+          // (the latency mixtures from the last pass would lag behind and make load and wait swing)
+          const sends = perReq(me, rest, solved.w);
+          for (const eid of x.edges) dbSends.set(eid, (sends * calls(byEdge.get(eid)!)) / x.calls);
+          dbCap = Math.min(dbCap, cap);
+          const holdMs = holdDb(me, rest, solved.w); // connection time per request
+          dbShiftMs += holdMs - holdDb(me, rest, me.w0);
+          if (!conn || conns / holdMs < (conn.c * up) / conn.holdMs) conn = { c: conns / up, holdMs, share: 1 / up };
         }
+        dbCapOf.set(id, capsNow);
         // async runtimes keep a request in memory while it waits for a connection or the libuv pool
         // (threaded servers leave it in the accept queue instead); waiting costs ~30% of a running request
-        const runnable = Math.min(lamLoad, cpuCap0, (slots * up * 1000) / holdEst);
+        const slotCap = up > 0 ? (slots * up * 1000) / holdEst : 0; // slots may be unlimited, pods may be zero
+        const runnable = Math.min(lamLoad, cpuCap0, slotCap);
         const waitingRps = rt.model !== 'threads' && rt.model !== 'sync' ? Math.max(0, runnable - Math.min(runnable, poolCap, dbCap)) : 0;
         const viewAt = (adm: number) =>
           runtimeView(rt, d, {
@@ -474,7 +516,6 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
             podRps: up > 0 ? adm / up : 0,
           });
         // two passes: GC costs CPU, which lowers what gets through, which lowers the GC rate
-        const slotCap = (slots * up * 1000) / holdEst;
         const rv1 = viewAt(Math.min(lamLoad, cpuCap0, slotCap, poolCap, dbCap));
         const gc1 = rt.allCores ? rv1.gcCpuMs : rv1.gcLoopMs;
         const cpuCapGc = Math.min((cores * upEff * 1000 * cont) / (appMs + gc1), rt.allCores ? Infinity : (cores * upEff * 1000 * cont) / (appMs + rv1.gcCpuMs));
@@ -493,7 +534,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         // slots are held through the queries, at the database wait solved above (last pass's wait would
         // make slots and database chase each other)
         const holdMs = Math.max(sMs, sMs + n(d, 'waitMs') + depMs + (onPool ? crypto : 0) + dbShiftMs);
-        if (threaded) tighten((slots * up * 1000) / holdMs, 'threads');
+        if (threaded) tighten(up > 0 ? (slots * up * 1000) / holdMs : 0, 'threads');
         // connection and libuv pools are queues of their own: requests wait there, not in front of the CPU
         muQueue = mu;
         tighten(dbCap, 'db-pool');
@@ -532,7 +573,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         const cpuPerReq = appMs + rv.gcCpuMs + crypto * (onPool ? 1 : 0);
         const coreCap = onPool ? vcpu : cores;
         // CPU it would use: what gets past the pools and slots (a dead process uses none)
-        const runs = mu === 0 ? 0 : Math.min(lamIn, threaded ? (slots * up * 1000) / holdMs : Infinity, poolCap, dbCap);
+        const runs = mu === 0 || up <= 0 ? 0 : Math.min(lamIn, threaded ? (slots * up * 1000) / holdMs : Infinity, poolCap, dbCap);
         st.cpu = Math.min((runs * cpuPerReq * (up > 0 ? up / upEff : 1)) / 1000, coreCap * reps);
         st.surge = ph.extraPods; // rollout pods: little CPU, full memory
         st.cpuCap = coreCap * reps;
@@ -649,6 +690,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         ...(pool ? [{ c: pool.c, rho: pool.rho, wait: pool.waitMs }] : []),
         ...(conn ? [{ c: conn.c, rho: conn.rho, wait: conn.waitMs }] : []),
       ]);
+      workShape.set(id, { sMs, cv });
       ownMs.set(id, baseMs + sMs + wait + stall + coldMs + (pool ? pool.svcMs + pool.waitMs : 0) + (conn?.waitMs ?? 0));
       if (last) {
         st.notes = notes;
@@ -676,6 +718,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           causes,
           timeoutMs: svc?.timeoutMs,
           resumes,
+          lanes: r === 'service' ? lanesOf(id) : undefined,
           cold: te?.cold,
           pool,
           conn,
@@ -702,7 +745,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
           const retries = r === 'service' ? n(d, 'retries') : 0;
           const q = 1 - ok; // 1 + q + q² + … + q^retries
           const amp = q >= 1 ? retries + 1 : (1 - q ** (retries + 1)) / (1 - q);
-          const f = served * (attemptsOf.get(e.id) ?? calls(e) * amp);
+          const f = served * (dbSends.get(e.id) ?? attemptsOf.get(e.id) ?? calls(e) * amp);
           edgeFlow[e.id] += f;
           lam.set(e.target, lam.get(e.target)! + f);
         }
@@ -753,8 +796,11 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
       const base = Math.min(own, ownBase.get(id) ?? 0);
       const qs = queuesOf.get(id) ?? [];
       const queuedMs = qs.reduce((a, q) => a + q.wait, 0);
-      // the work itself, once the request has its slot (queue waits come first)
-      const work = step(base, Math.max(0, own - base - queuedMs), ownOk);
+      // the work itself, once the request has its slot (queue waits come first). CPU work is far less
+      // variable than an exponential: its spread is the runtime's (cv), so part of it is fixed.
+      const shape = workShape.get(id);
+      const firm = shape ? Math.min(shape.sMs * Math.max(0, 1 - shape.cv), Math.max(0, own - base - queuedMs)) : 0;
+      const work = step(base + firm, Math.max(0, own - base - queuedMs - firm), ownOk);
       let me: Mix = instant;
       for (const q of qs) me = then(me, queued(q.c, q.rho, q.wait));
       me = then(me, work);
@@ -777,17 +823,39 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         // Calls a served request makes are counted from when it got its slot. A request that queued past
         // its deadline makes none in reality too, but feeding that back into pool sizes makes the passes
         // swing between "everyone times out" and "nobody does"; it only shows in the tracer's waterfalls.
-        // `count` units in a row after `pre`: what they add up to, and the calls actually made (sampled at
-        // the first, middle and last unit; when everything ends well before the deadline, all of them)
+        // `count` units in a row after `pre`: what they add up to, and how many calls get made. Unit i runs
+        // only if the ones before it worked and the deadline has not passed, so the number made falls along
+        // the row: counted one by one for the first few, then in blocks of doubling length (the count at
+        // both ends of a block bounds everything inside it). When the whole row ends well, all of them.
         const inRow = (pre: Mix, unit: Mix, count: number, each: (p: Mix) => number) => {
-          if (count <= 1) return { sum: repeat(unit, count), made: count * each(pre) };
-          const half = repeat(unit, (count - 1) / 2);
-          const most = then(half, half);
-          const sum = then(most, unit);
+          const sum = repeat(unit, count);
           const first = each(pre);
           const endsWell = then(pre, sum).reduce((a, c) => a + (c.ok && c.f + 20 * c.v < T ? c.p : 0), 0);
-          if (endsWell >= 1 - 1e-9) return { sum, made: count * first };
-          return { sum, made: (count * (first + 4 * each(then(pre, half)) + each(then(pre, most)))) / 6 };
+          if (count <= 1 || endsWell >= 1 - 1e-9) return { sum, made: count * first };
+          const whole = Math.floor(count);
+          let made = 0;
+          let cur = pre;
+          let at = 0;
+          let s0 = first;
+          for (; at < Math.min(whole, 8); at++) {
+            if (at > 0) s0 = each(cur);
+            made += s0;
+            if (s0 < 1e-9) return { sum, made };
+            cur = then(cur, unit);
+          }
+          s0 = each(cur);
+          let block = repeat(unit, 8);
+          while (at < whole && s0 >= 1e-9) {
+            const len = Math.min(at, whole - at);
+            const next = then(cur, len === at ? block : repeat(unit, len));
+            const s1 = each(next);
+            made += (len * (s0 + s1)) / 2;
+            cur = next;
+            at += len;
+            s0 = s1;
+            if (len === at / 2) block = then(block, block);
+          }
+          return { sum, made: made + (count - whole) * s0 };
         };
         for (const { e, k, ids } of callsTo.get(id)!) {
           const a = edgeMix(e);
@@ -801,7 +869,7 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
             deps = then(deps, row.sum);
           } else {
             // parallel queries still need a connection each: more than the pool holds go in waves
-            const lanes = isPooledDb(e.target) ? Math.max(1, n(d, 'dbPool', 10)) : Infinity;
+            const lanes = lanesOf(id)[e.target] ?? Infinity;
             if (k > lanes) {
               const waves = Math.floor(k / lanes);
               const wave = fanout(one, lanes);

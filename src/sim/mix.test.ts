@@ -126,10 +126,23 @@ test('sums keep their variance: 100 calls of 2 ms are never done in 100 ms', () 
   near(mean(repeat(step(0, 2), 100)), 200, 1e-6, 'mean');
 });
 
-test('a deadline is idempotent', () => {
+test('a deadline barely changes when applied twice, and moves smoothly', () => {
   const once = deadline(step(0, 100), 100);
-  near(okShare(deadline(once, 100)), okShare(once), 1e-9, 'same deadline twice');
-  near(mean(deadline(once, 100)), mean(once), 1e-6, 'same mean');
+  near(okShare(once), 1 - Math.exp(-1), 1e-9, 'exact the first time');
+  near(okShare(deadline(once, 100)), okShare(once), 0.03, 'same deadline twice');
+  // an upstream deadline sweeping past a downstream one: no cliffs
+  let prev = okShare(deadline(deadline(step(60, 40), 150), 100));
+  for (let t = 101; t <= 200; t++) {
+    const ok = okShare(deadline(deadline(step(60, 40), 150), t));
+    assert.ok(Math.abs(ok - prev) < 0.02, `jump at ${t}: ${prev} -> ${ok}`);
+    prev = ok;
+  }
+});
+
+test('huge fixed latencies still time out', () => {
+  const slow = step(2e7, 0);
+  assert.equal(okShare(deadline(fanout(slow, 2), 100)), 0);
+  near(mean(fanout(slow, 2)), 2e7, 1, 'the slowest of two fixed waits is that wait');
 });
 
 test('the slowest of two cache lookups keeps the all-hit outcome', () => {
