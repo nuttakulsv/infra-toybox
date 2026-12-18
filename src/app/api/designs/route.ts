@@ -5,9 +5,12 @@ import { sanitizeDesign } from '@/sim/design';
 const MAX_BYTES = 512 * 1024;
 const ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-// Client address as seen by the proxy in front of us. X-Real-IP and the LAST X-Forwarded-For hop
-// are written by ingress-nginx / Traefik; the first hop is whatever the client claims, so never key on it.
+// Proxy headers are only trustworthy when a proxy we control overwrites them (ingress-nginx sets
+// X-Real-IP and appends the peer as the LAST X-Forwarded-For hop). Exposed directly, a client can send
+// any value, so without TRUST_PROXY=1 everyone shares one bucket. The first XFF hop is never trusted.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 function clientIp(req: Request): string {
+  if (!TRUST_PROXY) return 'everyone';
   const real = req.headers.get('x-real-ip')?.trim();
   if (real) return real;
   const hops = req.headers.get('x-forwarded-for')?.split(',').map((s) => s.trim()).filter(Boolean);
@@ -17,14 +20,14 @@ function clientIp(req: Request): string {
 // Best-effort per-IP limit for anonymous saves, per process. The real limit lives at the
 // ingress (k8s/ingress.yaml); use Redis or the gateway when several replicas must share one.
 const hits = new Map<string, number[]>();
-function tooMany(ip: string) {
+function tooMany(key: string, max: number) {
   const now = Date.now();
-  const recent = (hits.get(ip) ?? []).filter((t) => now - t < 60_000);
+  const recent = (hits.get(key) ?? []).filter((t) => now - t < 60_000);
   recent.push(now);
-  hits.delete(ip); // re-insert so Map order = least recently seen first
-  hits.set(ip, recent);
+  hits.delete(key); // re-insert so Map order = least recently seen first
+  hits.set(key, recent);
   if (hits.size > 10_000) hits.delete(hits.keys().next().value!);
-  return recent.length > 20;
+  return recent.length > max;
 }
 
 // Read at most `max` bytes; null if the body is bigger.
@@ -51,7 +54,8 @@ async function readCapped(req: Request, max: number): Promise<string | null> {
 export async function POST(req: Request) {
   const pool = db();
   if (!pool) return Response.json({ error: 'Sharing is off: no DATABASE_URL configured.' }, { status: 503 });
-  if (tooMany(clientIp(req))) return Response.json({ error: 'Too many saves, try again in a minute.' }, { status: 429 });
+  // global cap first (whatever the key), then per client
+  if (tooMany('*global*', 300) || tooMany(clientIp(req), 20)) return Response.json({ error: 'Too many saves, try again in a minute.' }, { status: 429 });
 
   const text = await readCapped(req, MAX_BYTES);
   if (text === null) return Response.json({ error: 'Design too large.' }, { status: 413 });

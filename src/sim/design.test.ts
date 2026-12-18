@@ -40,6 +40,9 @@ test('rejects unknown kinds, dangling edges, and detaches parent loops', () => {
   assert.throws(() => sanitizeDesign({ nodes: [{ id: 'a', position: { x: 0, y: 0 }, data: { kind: 'virus' } }], edges: [] }));
   assert.throws(() => sanitizeDesign({ nodes: [box('a')], edges: [{ id: 'e', source: 'a', target: 'nope' }] }));
   assert.throws(() => sanitizeDesign('nope'));
+  for (const kind of ['constructor', '__proto__', 'toString']) assert.throws(() => sanitizeDesign({ nodes: [{ id: 'a', position: { x: 0, y: 0 }, data: { kind } }], edges: [] }), kind);
+  const go = sanitizeDesign({ nodes: [{ id: 'a', position: { x: 0, y: 0 }, data: { kind: 'go', runtime: 'constructor' } }], edges: [] });
+  assert.equal(go.nodes[0].data.runtime, 'go');
   const d = sanitizeDesign({ nodes: [box('a', 'b'), box('b', 'a')], edges: [] });
   assert.ok(d.nodes.some((n) => !n.parentId));
 });

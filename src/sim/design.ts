@@ -27,7 +27,7 @@ function cleanValue(key: string, v: unknown, dflt: Value): Value | undefined {
     const f = FIELDS[key];
     return num(v, f?.min ?? 0, f?.max ?? 1e9);
   }
-  if (key === 'runtime') return typeof v === 'string' && RUNTIMES[v] ? v : undefined;
+  if (key === 'runtime') return typeof v === 'string' && Object.hasOwn(RUNTIMES, v) ? v : undefined;
   const opts = FIELDS[key]?.options;
   if (opts) return opts.some((o) => o.value === v) ? (v as string) : undefined;
   return str(v, LIMITS.name);
@@ -45,7 +45,7 @@ export function sanitizeDesign(raw: unknown): Design {
   for (const n of graph.nodes) {
     if (!isObj(n) || !isObj(n.data) || !isObj(n.position)) throw new Error('bad node');
     const id = str(n.id, LIMITS.id);
-    const kind = KIND[n.data.kind as string];
+    const kind = typeof n.data.kind === 'string' && Object.hasOwn(KIND, n.data.kind) ? KIND[n.data.kind] : undefined;
     const x = num(n.position.x, -1e6, 1e6);
     const y = num(n.position.y, -1e6, 1e6);
     if (!id || ids.has(id) || !kind || x === undefined || y === undefined) throw new Error('bad node');

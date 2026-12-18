@@ -20,7 +20,11 @@ export type Runtime = {
   startupSec: number;    // time until a new pod passes readiness
 };
 
-export const RUNTIMES: Record<string, Runtime> = Object.fromEntries(
+// Lookup tables are null-prototype: user data indexes them, and 'constructor' or '__proto__'
+// must come back undefined, not a function from Object.prototype.
+const table = <T>(entries: Iterable<readonly [string, T]>): Record<string, T> => Object.assign(Object.create(null), Object.fromEntries(entries));
+
+export const RUNTIMES: Record<string, Runtime> = table(
   ([
     ['go', 'Go (net/http, Gin)', 18000, 'goroutines', true, 1, 0, 25, 20, 1, 2],
     ['rust', 'Rust (Axum)', 25000, 'async', true, 1, 0, 15, 12, 0.85, 1],
@@ -226,7 +230,7 @@ export const KINDS: Kind[] = [
   { id: 'zone', label: 'Region / AZ', emoji: '🗺️', role: 'group', category: 'Infrastructure', blurb: 'Kill it to rehearse a zone outage.', fields: [], defaults: { w: 600, h: 400 } },
 ];
 
-export const KIND: Record<string, Kind> = Object.fromEntries(KINDS.map((k) => [k.id, k]));
+export const KIND: Record<string, Kind> = table(KINDS.map((k) => [k.id, k] as const));
 
 export const CATEGORY_COLOR: Record<string, string> = {
   Clients: '#ffd6e7',
