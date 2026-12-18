@@ -76,8 +76,12 @@ test('placement: a call across regions pays the region round trip, across AZs ab
   };
   const [same, az, region] = (['same', 'az', 'region'] as const).map((w) => simulate(build(w)).total.latency);
   assert.ok(az - same > 1.4 && az - same < 1.8, `cross-AZ adds ${(az - same).toFixed(2)} ms for 2 queries`);
-  assert.ok(region - same > 139 && region - same < 146, `cross-region adds (plus pool queueing: connections are held 140 ms longer) ${(region - same).toFixed(1)} ms`);
+  // 2 × 70 ms of round trips, plus waiting for a connection: each pod's 10 are now held ~144 ms per
+  // request, so at 50 rps per pod they are ~72% busy (M/M/10 ≈ 10-15 ms of waiting)
+  assert.ok(region - same > 145 && region - same < 165, `cross-region adds ${(region - same).toFixed(1)} ms`);
   const g = build('region');
-  const t = traceTail(g, simulate(g))!;
+  const r = simulate(g);
+  const t = traceTail(g, r)!;
   assert.ok(t.p50 > 140, `tracer sees it too: ${t.p50}`);
+  assert.ok(Math.abs(t.mean - r.total.latency) / r.total.latency < 0.08, `tracer ${t.mean.toFixed(1)} vs fluid ${r.total.latency.toFixed(1)}`);
 });

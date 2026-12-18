@@ -113,3 +113,128 @@ test('the worst fan-out a share link allows cannot freeze the tracer', () => {
   assert.ok(t.n >= 100 && t.n < 4000, `sampled ${t.n}`);
   assert.equal(t.okRate, 0);
 });
+
+// ---- second review ----
+
+const nest = (g: Graph, child: string, parent: string) => {
+  g.nodes.find((x) => x.id === child)!.parentId = parent;
+  return g;
+};
+
+test('calls past the deadline are counted as work too', () => {
+  const g = graph(
+    [['u', 'users', { rps: 10 }], ['a', 'rust', { parallel: true, timeoutMs: 200 }], ['b', 'rust', { parallel: true, timeoutMs: 200 }], ['far', 's3'], ['r1', 'zone', { scope: 'region', rttMs: 400 }], ['r2', 'zone', { scope: 'region', rttMs: 400 }]],
+    [['u', 'a'], ['a', 'b', 1000], ['b', 'far', 1000]],
+  );
+  nest(g, 'a', 'r1');
+  nest(g, 'b', 'r1');
+  nest(g, 'far', 'r2');
+  const t0 = performance.now();
+  traceTail(g, simulate(g));
+  assert.ok(performance.now() - t0 < 3000, `took ${(performance.now() - t0).toFixed(0)} ms`);
+});
+
+test('a connection pool and its database settle instead of oscillating', () => {
+  const g = graph([['u', 'users', { rps: 1000 }], ['app', 'go', { replicas: 1, vCPU: 4, dbPool: 10 }], ['db', 'postgres', { vCPU: 1, queryMs: 1, latencyMs: 1, readRatio: 1 }]], [['u', 'app'], ['app', 'db']]);
+  const r = simulate(g);
+  // the pool's own equilibrium: 10 connections × 1000 / (1 ms network + 1 ms query + queueing) ≈ 900 queries/s
+  assert.ok(r.nodes.db.in > 850 && r.nodes.db.in < 950, `db ${r.nodes.db.in}`);
+  assert.equal(r.nodes.app.limit, 'db-pool');
+  const r2 = simulate(g, { scale: 1.0000001 });
+  assert.ok(Math.abs(r2.total.errorRate - r.total.errorRate) < 0.01, 'same answer for the same input');
+});
+
+test('many edges to one database stay fast to simulate', () => {
+  const spec: [string, string, Record<string, Value>?][] = [['u', 'users', { rps: 100 }], ['app', 'go'], ['db', 'postgres']];
+  const links: [string, string, number?][] = [['u', 'app']];
+  for (let i = 0; i < 1999; i++) links.push(['app', 'db', 0.001]);
+  const g = graph(spec, links);
+  const t0 = performance.now();
+  simulate(g);
+  assert.ok(performance.now() - t0 < 500, `took ${(performance.now() - t0).toFixed(0)} ms`);
+});
+
+test('parallel queries wait for a free connection', () => {
+  const g = (timeoutMs: number) => graph([['u', 'users', { rps: 1 }], ['app', 'express', { replicas: 1, dbPool: 1, parallel: true, timeoutMs }], ['db', 'postgres', { latencyMs: 20 }]], [['u', 'app'], ['app', 'db', 20]]);
+  const slow = simulate(g(10000));
+  assert.ok(slow.total.latency > 400, `20 queries over 1 connection: ${slow.total.latency} ms`);
+  const t = traceTail(g(10000), slow)!;
+  assert.ok(t.p50 > 400, `tracer ${t.p50}`);
+  assert.ok(simulate(g(100)).total.errorRate > 0.95);
+});
+
+test('a cache in front of slow storage: hits make the deadline, misses do not', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['app', 'go', { timeoutMs: 100 }], ['cache', 'redis', { hitRate: 0.9 }], ['s3', 's3', { latencyMs: 2000 }]], [['u', 'app'], ['app', 'cache'], ['cache', 's3']]);
+  const r = simulate(g);
+  assert.ok(Math.abs(r.total.errorRate - 0.1) < 0.02, `errors ${r.total.errorRate}`);
+  assert.ok(Math.abs(traceTail(g, r)!.okRate - 0.9) < 0.03);
+});
+
+test('requests too big to trace are left out, not counted as failures', () => {
+  const g = graph([['u', 'users', { rps: 1 }], ['a', 'rust', { parallel: true }], ['b', 'rust', { parallel: true, replicas: 5 }], ['s3', 's3', { rateLimit: 0 }]], [['u', 'a'], ['a', 'b', 100], ['b', 's3', 100]]);
+  const r = simulate(g);
+  assert.ok(r.total.errorRate < 0.01);
+  const t = traceTail(g, r);
+  assert.ok(!t || t.okRate > 0.99, `ok ${t?.okRate}`);
+});
+
+test('GC runs at the rate requests get through', () => {
+  const g = graph([['u', 'users', { rps: 500 }], ['app', 'nestjs', { replicas: 1, ramGB: 0.5, dbPool: 1 }], ['db', 'postgres', { latencyMs: 2000 }]], [['u', 'app'], ['app', 'db']]);
+  const rt = simulate(g).nodes.app.runtime!;
+  const perSec = rt.pauses.reduce((a, p) => a + p.perSec, 0);
+  assert.ok(perSec < 1, `${perSec} collections per second for 0.5 rps`);
+});
+
+test('a rolling update of one replica surges a new pod first (no downtime)', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['app', 'go', { replicas: 1 }]], [['u', 'app']]);
+  const r = simulate(g, { live: { app: { deploy: { strategy: 'rolling', t: 1, badRate: 0 } } } });
+  assert.ok(r.total.errorRate < 0.01, `errors ${r.total.errorRate}`);
+  assert.equal(r.nodes.app.newShare, 0, 'no traffic before the new pod is ready');
+});
+
+test('parallel retries pay for their time', () => {
+  const g = graph([['u', 'users', { rps: 5 }], ['app', 'go', { parallel: true, retries: 5, timeoutMs: 500 }], ['pay', 'payment', { latencyMs: 400, errorRate: 0.5, rateLimit: 0 }]], [['u', 'app'], ['app', 'pay']]);
+  const r = simulate(g);
+  assert.ok(Math.abs(r.total.errorRate - 0.5) < 0.03, `errors ${r.total.errorRate}`);
+  assert.ok(Math.abs(traceTail(g, r)!.okRate - 0.5) < 0.04);
+});
+
+test('a self-hosted proxy needs host CPU', () => {
+  const g = nest(graph([['u', 'users', { rps: 5000 }], ['host', 'docker', { vCPU: 1 }], ['proxy', 'nginx', { vCPU: 4, rpsPerCore: 2000 }]], [['u', 'proxy']]), 'proxy', 'host');
+  const r = simulate(g);
+  assert.ok(r.total.errorRate > 0.4, `errors ${r.total.errorRate}`);
+  assert.ok(r.groups.host.cpu > 0.9);
+});
+
+test('a backlog is drained once, shared by competing consumers', () => {
+  const g = graph([['u', 'users', { rps: 0 }], ['q', 'rabbitmq'], ['w1', 'worker'], ['w2', 'worker']], [['u', 'q'], ['q', 'w1'], ['q', 'w2']]);
+  let live: Live = { q: { backlogs: { '*': 100 }, backlog: 100 } };
+  const r = simulate(g, { live });
+  assert.ok(r.edges.e1.rps + r.edges.e2.rps <= 100 / 1 + 1e-6, `pulled ${r.edges.e1.rps + r.edges.e2.rps}/s from 100 messages`);
+  live = advance(g, live, r, 1);
+  assert.ok(live.q.backlog! >= 0 && live.q.backlog! < 100);
+});
+
+test('HPA minimum is reached once, and the maximum holds', () => {
+  const g = graph([['u', 'users', { rps: 500 }], ['app', 'go', { replicas: 1, autoscale: true, minReplicas: 4, maxReplicas: 4 }]], [['u', 'app']]);
+  let live: Live = {};
+  for (let t = 0; t < 30; t += 0.5) {
+    live = advance(g, live, simulate(g, { live }), 0.5);
+    const a = live.app;
+    assert.ok((a.replicas ?? 1) + (a.pending?.length ?? 0) <= 4, `t=${t}: ${a.replicas} ready + ${a.pending?.length} pending`);
+  }
+  assert.equal(live.app.replicas, 4);
+});
+
+test('a client edge with no calls sends nothing to trace', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['pay', 'payment', { errorRate: 1 }]], [['u', 'pay', 0]]);
+  const r = simulate(g);
+  assert.equal(r.total.errorRate, 0);
+  assert.equal(traceTail(g, r)!.okRate, 1);
+});
+
+test('the tracer names the real cause of a failure', () => {
+  const g = graph([['u', 'users', { rps: 10 }], ['pay', 'payment', { errorRate: 1 }]], [['u', 'pay']]);
+  const worst = traceTail(g, simulate(g))!.traces.worst!;
+  assert.ok(worst.spans.some((s) => s.note?.includes('error')), JSON.stringify(worst.spans.map((s) => s.note)));
+});

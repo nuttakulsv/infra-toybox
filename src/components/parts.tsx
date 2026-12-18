@@ -49,7 +49,8 @@ export const ToyNodeView = memo(function ToyNodeView({ id, data, selected }: Nod
   if (!k) return null;
   const mood: Mood = st?.mood ?? 'idle';
   const replicas = st?.replicas ?? (k.role === 'service' ? Number(data.replicas) : 1);
-  const util = st ? Math.min(1, st.util) : 0;
+  const util = st && !Number.isNaN(st.util) ? Math.min(1, st.util) : 0; // a dead part shows a full bar
+  const capacityLabel = st && st.capacity > 0 && Number.isFinite(st.util) ? `${Math.round(st.util * 100)}% of capacity` : 'no capacity';
   const stack = Math.min(3, replicas - 1);
   return (
     <div className={`toy mood-${mood}${selected ? ' selected' : ''}${data.down ? ' is-down' : ''}`} data-stack={stack} style={{ ['--tint' as string]: CATEGORY_COLOR[k.category] }}>
@@ -62,7 +63,7 @@ export const ToyNodeView = memo(function ToyNodeView({ id, data, selected }: Nod
         <div className="toy-name" title={data.name}>{data.name}</div>
         <div className="toy-sub">{subtitle(data)}</div>
         {k.role !== 'source' && (
-          <div className="toy-bar" title={st ? `${Math.round(st.util * 100)}% of capacity` : ''}>
+          <div className="toy-bar" title={st ? capacityLabel : ''}>
             <i style={{ width: `${util * 100}%` }} />
           </div>
         )}

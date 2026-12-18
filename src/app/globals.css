@@ -91,6 +91,8 @@ a { color: #6b4fd8; cursor: pointer; text-decoration: underline; text-underline-
 
 /* ---------- canvas ---------- */
 .canvas { grid-row: 2; position: relative; min-width: 0; }
+/* React Flow follows the OS theme by default; this page has one (light) theme */
+.canvas .react-flow { color-scheme: light; }
 .empty { position: absolute; inset: 40% 20% auto; text-align: center; color: var(--muted); font-size: 16px; pointer-events: none; }
 .react-flow__handle { width: 12px; height: 12px; background: #fff; border: 2px solid var(--ink); }
 .react-flow__handle:hover { background: var(--pink); }
@@ -335,6 +337,41 @@ textarea {
   line-height: 1.4;
 }
 .toast .btn { color: var(--ink); white-space: nowrap; }
+
+@media (max-width: 900px) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto clamp(320px, 60vh, 560px) auto auto auto;
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+  .topbar { flex-wrap: wrap; padding: 10px 12px; overflow: visible; }
+  .topbar > * { min-width: 0; max-width: 100%; }
+  .topbar .sep, .topbar .grow { display: none; }
+  .canvas { grid-column: 1; grid-row: 2; }
+  .canvas .react-flow__minimap { display: none; } /* would cover half the canvas */
+  .palette {
+    grid-column: 1;
+    grid-row: 3;
+    max-height: clamp(180px, 40vh, 360px);
+    border-right: 0;
+    border-top: 2px solid var(--ink);
+  }
+  .items { grid-template-columns: repeat(auto-fill, minmax(98px, 1fr)); }
+  .inspector {
+    grid-column: 1;
+    grid-row: 4;
+    min-width: 0;
+    overflow: visible;
+    overflow-wrap: anywhere;
+    border-left: 0;
+    border-top: 2px solid var(--ink);
+  }
+  .insp-head > div, .field input, .field select { min-width: 0; max-width: 100%; }
+  .statusbar { grid-row: 5; flex-wrap: wrap; gap: 8px 14px; padding: 10px 12px; white-space: normal; overflow: visible; }
+  .spark { max-width: 100%; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .flow-dot { display: none; }

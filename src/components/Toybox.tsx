@@ -9,13 +9,15 @@ import { sanitizeDesign } from '@/sim/design';
 import { BoxNodeView, FlowEdgeView, LIMIT_LABEL, MOOD_FACE, SimContext, ToyNodeView, type FlowEdge, type ToyNode } from './parts';
 import Inspector from './Inspector';
 import { LatencyCard } from './TailPanel';
-import { traceTail } from '@/sim/tracer';
+import { traceTail, type Tail } from '@/sim/tracer';
+import type { CapacityReply, CapacityRequest } from './capacity.worker';
 
 const nodeTypes = { toy: ToyNodeView, box: BoxNodeView };
 const edgeTypes = { flow: FlowEdgeView };
 const SAVE_KEY = 'toybox:design';
 const PREV_KEY = 'toybox:previous';
 const TICK_MS = 500;
+const TAIL_INTERVAL_MS = 2000;
 const THINK_SEC = 5; // "a user clicks something every 5 s" when turning rps into active users
 
 type Pattern = 'steady' | 'wave' | 'spike' | 'ramp' | 'flash';
@@ -71,15 +73,28 @@ function App() {
   const [traffic, setTraffic] = useState(1);
   const [pattern, setPattern] = useState<Pattern>('steady');
   const [history, setHistory] = useState<Sample[]>([]);
-  const [maxInfo, setMaxInfo] = useState<ReturnType<typeof findMax> | 'none'>();
-  const [ideas, setIdeas] = useState<Upgrade[] | 'busy'>();
+  const [liveRevision, setLiveRevision] = useState(0);
+  const [tail, setTail] = useState<Tail | null>(null);
+  const [capacityRequest, setCapacityRequest] = useState<(CapacityRequest & { graphKey: string })>();
+  const [capacityReply, setCapacityReply] = useState<CapacityReply>();
+  const capacityRevision = useRef(0);
   const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
   const [dbOn, setDbOn] = useState(false);
   const [filter, setFilter] = useState('');
   const [loaded, setLoaded] = useState(false);
-  const graph = useMemo(() => toGraph(nodes, edges), [nodes, edges]);
-  const graphRef = useRef(graph);
-  graphRef.current = graph;
+  // Moving or selecting a part does not change the simulation graph.
+  const graphKey = useMemo(() => JSON.stringify(toGraph(nodes, edges)), [nodes, edges]);
+  const graph = useMemo(() => JSON.parse(graphKey) as Graph, [graphKey]);
+  const simSettings = useMemo(() => ({ graph, speed, traffic, pattern, liveRevision }), [graph, speed, traffic, pattern, liveRevision]);
+  const lastTrace = useRef<{ settings: typeof simSettings; at: number } | null>(null);
+  const selNode = nodes.find((n) => n.selected);
+  const selEdge = selNode ? undefined : edges.find((e) => e.selected);
+  const overview = !selNode && !selEdge;
+  const activeRequest = capacityRequest?.graphKey === graphKey ? capacityRequest : undefined;
+  const capacity = activeRequest && capacityReply?.revision === activeRequest.revision ? capacityReply : undefined;
+  const thinking = !!activeRequest && capacity?.ideas === undefined;
+  const maxInfo = capacity ? capacity.max ?? 'none' : undefined;
+  const ideas = capacity?.ideas;
 
   const say = useCallback((msg: string, action?: { label: string; run: () => void }) => setToast({ msg, action }), []);
   useEffect(() => {
@@ -88,14 +103,20 @@ function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  const resetClock = () => {
+  const clearCapacity = useCallback(() => {
+    capacityRevision.current++;
+    setCapacityRequest(undefined);
+    setCapacityReply(undefined);
+  }, []);
+
+  const resetClock = useCallback(() => {
     liveRef.current = {};
     clock.current = 0;
     setLive({});
     setHistory([]);
-    setMaxInfo(undefined);
-    setIdeas(undefined);
-  };
+    setLiveRevision((revision) => revision + 1);
+    clearCapacity();
+  }, [clearCapacity]);
   // every design from outside (share link, file, localStorage) goes through the same allowlist; throws if invalid
   const load = useCallback(
     (raw: unknown, fit = true) => {
@@ -106,7 +127,7 @@ function App() {
       resetClock();
       fitPending.current = fit;
     },
-    [setNodes, setEdges],
+    [setNodes, setEdges, resetClock],
   );
   // fit once React Flow has measured the freshly loaded nodes
   const fitPending = useRef(false);
@@ -166,9 +187,10 @@ function App() {
 
   // the clock: simulate every tick, advance autoscalers/rollouts/backlogs while running
   useEffect(() => {
-    const tick = () => {
-      const g = graphRef.current;
-      const dt = running ? (TICK_MS / 1000) * speed : 0;
+    const { graph: g, speed, traffic, pattern } = simSettings;
+    // the first call only recomputes (settings or the selection changed); only the interval moves the clock
+    const tick = (step = true) => {
+      const dt = running && step ? (TICK_MS / 1000) * speed : 0;
       clock.current += dt;
       const r = simulate(g, { scale: traffic * PATTERNS[pattern].at(clock.current), live: liveRef.current });
       if (running) {
@@ -177,11 +199,69 @@ function App() {
       }
       setRes(r);
       setLive(liveRef.current);
+      const now = performance.now();
+      const previous = lastTrace.current;
+      if (overview && (previous?.settings !== simSettings || (running && now - previous.at >= TAIL_INTERVAL_MS))) {
+        lastTrace.current = { settings: simSettings, at: now };
+        setTail(traceTail(g, r, { n: 2000, budgetMs: 40 }));
+      }
     };
-    tick();
-    const id = setInterval(tick, TICK_MS);
+    tick(false);
+    if (!running) return;
+    const id = setInterval(() => tick(), TICK_MS);
     return () => clearInterval(id);
-  }, [running, speed, traffic, pattern, graph]);
+  }, [running, simSettings, overview]);
+
+  useEffect(() => {
+    if (!capacityRequest) return;
+    if (capacityRequest.graphKey !== graphKey) {
+      clearCapacity();
+      return;
+    }
+    const { revision, graph: g, live: snapshot } = capacityRequest;
+    let worker: Worker | undefined;
+    let timer: number | undefined;
+    let closed = false;
+    const current = () => !closed && revision === capacityRevision.current;
+    const receive = (reply: CapacityReply) => {
+      if (!current() || reply.revision !== revision) return;
+      setCapacityReply(reply);
+      if (reply.ideas !== undefined) {
+        closed = true;
+        worker?.terminate();
+        worker = undefined;
+      }
+    };
+    const fallback = () => {
+      worker?.terminate();
+      worker = undefined;
+      if (!current() || timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        if (!current()) return;
+        try {
+          const max = findMax(g, snapshot);
+          receive({ revision, max, ideas: max ? upgradeIdeas(g, snapshot, max) : [] });
+        } catch {
+          clearCapacity();
+          say('Could not measure capacity.');
+        }
+      }, 30);
+    };
+    try {
+      worker = new Worker(new URL('./capacity.worker.ts', import.meta.url), { type: 'module' });
+      worker.onmessage = (event: MessageEvent<CapacityReply>) => receive(event.data);
+      worker.onerror = (event) => { event.preventDefault(); fallback(); };
+      worker.onmessageerror = fallback;
+      worker.postMessage({ revision, graph: g, live: snapshot });
+    } catch {
+      fallback();
+    }
+    return () => {
+      closed = true;
+      worker?.terminate();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [capacityRequest, graphKey, clearCapacity, say]);
 
   // ---- placing things ----
   const absPos = useCallback((id: string): XYPosition => rf.getInternalNode(id)?.internals.positionAbsolute ?? { x: 0, y: 0 }, [rf]);
@@ -258,10 +338,6 @@ function App() {
   const onConnect = (c: Connection) => setEdges((es) => addEdge({ ...c, type: 'flow', data: { calls: 1, weight: 1 } }, es));
 
   // ---- editing ----
-  const selNode = nodes.find((n) => n.selected);
-  const selEdge = selNode ? undefined : edges.find((e) => e.selected);
-  // sampled requests for percentiles; only while the overview (where it shows) is open
-  const tail = useMemo(() => (res && !selNode && !selEdge ? traceTail(graph, res, { n: 2000 }) : null), [res, graph, selNode, selEdge]);
   const onNodeData = (id: string, patch: Partial<NodeData>) => rf.updateNodeData(id, patch);
   const onEdgeData = (id: string, patch: { calls?: number; weight?: number }) =>
     setEdges((es) => es.map((e) => (e.id === id ? { ...e, data: { calls: 1, weight: 1, ...e.data, ...patch } } : e)));
@@ -272,21 +348,20 @@ function App() {
     else delete next[id].deploy;
     liveRef.current = next;
     setLive(next);
+    setLiveRevision((revision) => revision + 1);
+    clearCapacity();
     if (strategy && !running) say('The clock is paused: press ▶ to watch the rollout.');
   };
   const onDelete = () => {
     if (selNode) rf.deleteElements({ nodes: [{ id: selNode.id }] });
     else if (selEdge) rf.deleteElements({ edges: [{ id: selEdge.id }] });
   };
-  // find the max now, then try upgrades a tick later so the number shows up at once
   const measure = (g: Graph) => {
-    const max = findMax(g, liveRef.current);
-    setMaxInfo(max ?? 'none');
-    setIdeas(max ? 'busy' : undefined);
-    if (max) setTimeout(() => setIdeas(upgradeIdeas(g, liveRef.current, max)), 30);
+    setCapacityRequest({ revision: ++capacityRevision.current, graph: g, graphKey: JSON.stringify(g), live: liveRef.current });
+    setCapacityReply(undefined);
   };
   const applyIdea = (u: Upgrade) => {
-    rf.updateNodeData(u.id, u.patch);
+    setNodes((ns) => ns.map((n) => n.id === u.id ? { ...n, data: { ...n.data, ...u.patch } } : n));
     measure({ ...graph, nodes: graph.nodes.map((x) => (x.id === u.id ? { ...x, data: { ...x.data, ...u.patch } } : x)) });
     say(`${u.name}: ${u.change}`);
   };
@@ -348,7 +423,7 @@ function App() {
           <select className="pill" value={pattern} onChange={(e) => setPattern(e.target.value as Pattern)} aria-label="Traffic pattern">
             {Object.entries(PATTERNS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
           </select>
-          <button className="pill accent" onClick={() => measure(graph)}>🔍 How much can it take?</button>
+          <button className="pill accent" aria-busy={thinking} onClick={() => measure(graph)}>{thinking ? '🔍 Thinking…' : '🔍 How much can it take?'}</button>
           <div className="grow" />
           <button className="pill" onClick={share} disabled={!dbOn} title={dbOn ? 'Save a snapshot and copy a share link' : 'Sharing needs DATABASE_URL on the server'}>🔗 Share</button>
           <button className="pill" onClick={exportJson}>⬇ Export</button>
@@ -426,7 +501,7 @@ function App() {
               </dl>
               {t.bottleneck && t.bottleneck.util > 0.5 && (
                 <p>
-                  Busiest part: <a onClick={() => selectNode(t.bottleneck!.id)}>{t.bottleneck.name}</a> at {Math.round(t.bottleneck.util * 100)}%, limited by {LIMIT_LABEL[t.bottleneck.limit]}.
+                  Busiest part: <a onClick={() => selectNode(t.bottleneck!.id)}>{t.bottleneck.name}</a> {Number.isFinite(t.bottleneck.util) ? `at ${Math.round(t.bottleneck.util * 100)}%` : '(no capacity)'}, limited by {LIMIT_LABEL[t.bottleneck.limit]}.
                 </p>
               )}
             </section>
@@ -434,7 +509,8 @@ function App() {
           <LatencyCard tail={tail} onSelectNode={selectNode} />
           <section className="card">
             <h3>🔍 How much can it take?</h3>
-            {maxInfo === undefined && <p className="muted">Press the button at the top: we push traffic up until something breaks.</p>}
+            {thinking && maxInfo === undefined && <p className="muted" role="status">Thinking…</p>}
+            {!thinking && maxInfo === undefined && <p className="muted">Press the button at the top: we push traffic up until something breaks.</p>}
             {maxInfo === 'none' && <p className="muted">Add a client (🧑‍💻 Web users) with some traffic first.</p>}
             {maxInfo && maxInfo !== 'none' && (
               <>
@@ -450,7 +526,7 @@ function App() {
                     Breaks first: <a onClick={() => selectNode(maxInfo.breaksAt!.id)}>{maxInfo.breaksAt.name}</a> ({LIMIT_LABEL[maxInfo.breaksAt.limit]}).
                   </p>
                 )}
-                {ideas === 'busy' && <p className="muted small">Trying upgrades…</p>}
+                {ideas === undefined && <p className="muted small" role="status">Trying upgrades…</p>}
                 {Array.isArray(ideas) && ideas.length > 0 && (
                   <div className="ideas">
                     <p><b>What if you upgrade?</b> Each line doubles one thing and measures again:</p>

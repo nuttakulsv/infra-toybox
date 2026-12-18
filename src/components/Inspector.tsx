@@ -21,7 +21,7 @@ type Props = {
 
 export default function Inspector(p: Props) {
   if (p.edge) return <EdgePanel {...p} edge={p.edge} />;
-  if (p.node) return <NodePanel {...p} node={p.node} />;
+  if (p.node) return <NodePanel key={p.node.id} {...p} node={p.node} />;
   return <aside className="inspector">{p.children}</aside>;
 }
 
@@ -79,7 +79,7 @@ function NodePanel({ node, edges, nodes, live, onNodeData, onEdgeData, onDeploy,
           <dl>
             <dt>In</dt><dd>{fmt(st.in)} rps</dd>
             <dt>Capacity</dt><dd>{fmt(st.capacity)} rps</dd>
-            <dt>Busy</dt><dd className={st.util > 1 ? 'bad' : st.util > 0.85 ? 'warn' : ''}>{Number.isFinite(st.util) ? `${Math.round(st.util * 100)}%` : '∞'}</dd>
+            <dt>Busy</dt><dd className={st.util > 1 ? 'bad' : st.util > 0.85 ? 'warn' : ''}>{st.capacity > 0 && Number.isFinite(st.util) ? `${Math.round(st.util * 100)}%` : 'no capacity'}</dd>
             <dt>Latency</dt><dd>{fmtMs(st.latency)}{st.own < st.latency - 0.05 ? <small> ({fmtMs(st.own)} here)</small> : null}</dd>
             <dt>In flight</dt><dd>{fmt(st.inflight, 1)}</dd>
             <dt>Success</dt><dd className={st.success < 0.99 ? 'bad' : ''}>{(st.success * 100).toFixed(st.success < 0.999 ? 1 : 0)}%</dd>
@@ -211,13 +211,13 @@ function CodePanel({ node, edges, nodes, onNodeData, onEdgeData }: { node: ToyNo
     const patch: Partial<NodeData> = { cpuMs: result.cpuMs, waitMs: result.waitMs, cryptoMs: result.cryptoMs };
     const done: string[] = [`CPU ${result.cpuMs} ms`];
     if (result.cryptoMs) done.push(`hashing ${result.cryptoMs} ms`);
-    if (result.syncOverAsync && node.data.runtime === 'dotnet') {
-      patch.syncOverAsync = true;
-      done.push('blocks on async');
+    if (node.data.runtime === 'dotnet') {
+      patch.syncOverAsync = result.syncOverAsync;
+      if (result.syncOverAsync) done.push('blocks on async');
     }
-    if (result.pinned && node.data.runtime === 'spring-vt') {
-      patch.pinned = true;
-      done.push('pinned virtual threads');
+    if (node.data.runtime === 'spring-vt') {
+      patch.pinned = result.pinned;
+      if (result.pinned) done.push('pinned virtual threads');
     }
     onNodeData(node.id, patch);
     const byRole: [string, number, string][] = [

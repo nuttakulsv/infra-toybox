@@ -7,7 +7,7 @@ import type { Tail, Trace, SpanPart } from '@/sim/tracer';
 const TRACE_CHOICES = [
   { id: 'p50', label: 'Typical (p50)' },
   { id: 'p99', label: 'Slow (p99)' },
-  { id: 'worst', label: 'Slowest' },
+  { id: 'worst', label: 'Slowest (incl. failed)' },
 ] as const;
 
 const PARTS: { id: SpanPart; label: string }[] = [
@@ -112,7 +112,7 @@ export function LatencyCard({ tail, onSelectNode }: { tail: Tail | null; onSelec
   return (
     <section className="card tail-card">
       <h3>⏱️ Latency, request by request</h3>
-      <p className="muted">{fmt(tail.n)} simulated requests, each sampled through every hop</p>
+      <p className="muted">Latency of {fmt(Math.round(tail.n * tail.okRate))} successful requests ({fmt(tail.n)} sampled{tail.cut > 0 ? `, ${fmt(tail.cut)} too big to trace` : ''})</p>
       <div className="tail-chips">
         {percentiles.map(({ label, ms }) => (
           <div className={`tail-chip ${chipTone(ms)}`} key={label}>
@@ -144,7 +144,11 @@ function partTime(ms: number) {
 }
 
 export function TraceWaterfall({ trace, onSelectNode }: { trace: Trace; onSelectNode: (id: string) => void }): JSX.Element {
-  const scale = trace.ms > 0 ? trace.ms : 1;
+  const end = trace.spans.reduce((latest, span) => Math.max(latest, span.end), trace.ms);
+  const scale = end > 0 ? end : 1;
+  const responsePosition = `${trace.ms / scale * 100}%`;
+  const timedOut = !trace.ok && trace.spans.some((span) => !span.ok && span.note?.split(', ').includes('timeout'));
+  const responseLabel = timedOut ? 'client gave up' : 'response';
   const failure = trace.spans
     .filter((span) => !span.ok)
     .map((span) => span.note?.replace(/^retry \d+(, )?/, ''))
@@ -155,32 +159,43 @@ export function TraceWaterfall({ trace, onSelectNode }: { trace: Trace; onSelect
       <div className="wf-header">
         <strong>{fmtMs(trace.ms)}</strong> · {trace.ok ? 'ok' : <span className="wf-failed">failed{failure && ` (${failure})`}</span>}
       </div>
-      {trace.spans.map((span, i) => {
-        const duration = span.end - span.start;
-        const own = PARTS.reduce((sum, { id }) => sum + (span.parts[id] ?? 0), 0);
-        return (
-          <div className="wf-row" key={`${span.id}-${i}`} title={`${span.name}: ${fmtMs(duration)} (own ${partTime(own)})`}>
-            <div className="wf-label" style={{ paddingLeft: `min(${span.depth * 8}px, 50%)` }}>
-              <button type="button" className="wf-node" onClick={() => onSelectNode(span.id)}>{span.name}</button>
-              {span.note && <span className="wf-note muted small">{span.note}</span>}
-            </div>
-            <div className="wf-track">
-              <div className={`wf-bar${span.ok ? '' : ' wf-bar-failed'}`} style={{ left: `${span.start / scale * 100}%`, width: `${duration / scale * 100}%` }}>
-                {PARTS.map(({ id, label }) => {
-                  const ms = span.parts[id] ?? 0;
-                  if (ms <= 0 || duration <= 0) return null;
-                  return <span key={id} className={`wf-part wf-${id}`} style={{ width: `${ms / duration * 100}%` }} title={`${label} ${partTime(ms)}`} />;
-                })}
-                <span className="wf-waiting wf-remainder" title={`waiting on calls ${partTime(Math.max(0, duration - own))}`} />
+      <div className="wf-axis">
+        <div />
+        <div className="wf-end-label">
+          <span style={{ left: responsePosition, transform: `translateX(-${responsePosition})` }}>{responseLabel}</span>
+        </div>
+      </div>
+      <div className="wf-timeline">
+        <div className="wf-end-overlay" aria-hidden="true">
+          <div className="wf-end-line" style={{ left: responsePosition }} />
+        </div>
+        {trace.spans.map((span, i) => {
+          const duration = span.end - span.start;
+          const own = PARTS.reduce((sum, { id }) => sum + (span.parts[id] ?? 0), 0);
+          return (
+            <div className="wf-row" key={`${span.id}-${i}`} title={`${span.name}: ${fmtMs(duration)} (own ${partTime(own)})`}>
+              <div className="wf-label" style={{ paddingLeft: `min(${span.depth * 8}px, 50%)` }}>
+                <button type="button" className="wf-node" onClick={() => onSelectNode(span.id)}>{span.name}</button>
+                {span.note && <span className="wf-note muted small">{span.note}</span>}
+              </div>
+              <div className="wf-track">
+                <div className={`wf-bar${span.ok ? '' : ' wf-bar-failed'}`} style={{ left: `${span.start / scale * 100}%`, width: `${duration / scale * 100}%` }}>
+                  {PARTS.map(({ id, label }) => {
+                    const ms = span.parts[id] ?? 0;
+                    if (ms <= 0 || duration <= 0) return null;
+                    return <span key={id} className={`wf-part wf-${id}`} style={{ width: `${ms / duration * 100}%` }} title={`${label} ${partTime(ms)}`} />;
+                  })}
+                  <span className="wf-waiting wf-remainder" title={`waiting on calls ${partTime(Math.max(0, duration - own))}`} />
+                </div>
               </div>
             </div>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
       <div className="wf-axis">
         <div />
         <div className="wf-axis-labels">
-          <span>0</span><span>{fmtMs(trace.ms / 2)}</span><span>{fmtMs(trace.ms)}</span>
+          <span>0</span><span>{fmtMs(scale / 2)}</span><span>{fmtMs(scale)}</span>
         </div>
       </div>
       <div className="wf-legend" role="group" aria-label="Time breakdown legend">

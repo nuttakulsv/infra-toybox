@@ -141,6 +141,8 @@ The coefficients come from runtime documentation and source (the Go GC guide, Ho
 
 The flow model gives averages. The request tracer samples single requests through the graph: lognormal service times (variability depends on the runtime), M/M/c queue waits that only some requests pay, GC pauses that catch requests while they run or when a reply arrives, throttling stalls, cold pods, fractional call counts, retries and timeouts. Parallel calls wait for the slowest one, which is why a page that fans out to 30 shards has a median close to one shard's p99. The sampler is seeded, so the same design gives the same percentiles.
 
+The flow model doesn't pass a single average around either. Each part's latency is a small mixture of shifted exponentials, each tagged with how the request ended, so "90% answered from cache in 1 ms, 10% wait 2 s for S3" stays two outcomes instead of becoming "everyone waits 200 ms". Sequential calls, retries (which take time before the caller's deadline), the slowest of N parallel calls (P(max ≤ t) = F(t)^N), cache hits and timeouts are operations on that mixture, and its answers agree with the tracer's within a point or two. A few loops are solved directly instead of iterated: a connection pool and the database behind it (the pool can only push what the database answers), and CPU shares on a crowded host (max-min fair, like CFS weights).
+
 Defaults are conservative guesses for a small JSON endpoint on a modern cloud vCPU, not benchmark peaks. Treat the output as "which part breaks first and roughly when", and tune the numbers to what you measure. Every field is editable.
 
 ## Project layout
@@ -150,6 +152,7 @@ src/sim/catalog.ts     parts, runtimes and their default numbers
 src/sim/engine.ts      the flow model, clock (HPA, rollouts, backlog, warm-up), "how much can it take"
 src/sim/runtime.ts     GC, heap limits, CFS throttling and JIT warm-up per runtime
 src/sim/tracer.ts      per-request sampling: percentiles, histogram, waterfalls
+src/sim/mix.ts         latency as a mixture: sequential, retry, slowest-of-N, deadline
 src/sim/analyzer.ts    the paste-a-handler estimator
 src/sim/templates.ts   the twelve starter designs
 src/components/        canvas, nodes, inspector

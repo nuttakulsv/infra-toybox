@@ -13,6 +13,7 @@
 // Everything is seeded, so the same state gives the same percentiles (no flicker between ticks).
 
 import { KIND } from './catalog.ts';
+import { erlangC } from './mix.ts';
 import type { Graph, SimEdge, SimResult, TailParams } from './engine.ts';
 
 export type SpanPart = 'net' | 'queue' | 'work' | 'gc' | 'throttle';
@@ -29,6 +30,7 @@ export type Span = {
 export type Trace = { ms: number; ok: boolean; spans: Span[] };
 export type Tail = {
   n: number;       // requests sampled
+  cut: number;     // requests too big to trace (more than MAX_HOPS node visits), left out of everything
   okRate: number;
   mean: number;    // ms, successful requests
   p50: number;
@@ -53,23 +55,15 @@ function rng(seed: number) {
   };
 }
 
-/** Erlang C: probability an arrival has to wait in an M/M/c queue at utilization rho. */
-export function erlangC(c: number, rho: number): number {
-  if (rho <= 0) return 0;
-  if (rho >= 1) return 1;
-  const k = Math.max(1, Math.round(c));
-  const a = k * rho;
-  let b = 1; // Erlang B, built up iteratively (stable for large k)
-  for (let i = 1; i <= k; i++) b = (a * b) / (i + a * b);
-  return b / (1 - rho * (1 - b));
-}
+export { erlangC };
 
 const MAX_HOPS = 5000; // node visits per sampled request
 const BUDGET = 500_000; // node visits per traceTail call; past it, stop sampling (keeping at least 100 requests)
 
 const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : NaN);
 
-export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: number } = {}): Tail | null {
+/** budgetMs: stop sampling after this much wall time (keeping at least 100 requests), so a UI tick stays responsive */
+export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: number; budgetMs?: number } = {}): Tail | null {
   let N = opts.n ?? 4000;
   const seed = opts.seed ?? 42;
   const byId = new Map(g.nodes.map((x) => [x.id, x]));
@@ -99,7 +93,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     const pick = (list: SimEdge[]) => {
       const w = list.map((e) => res.edges[e.id]?.rps ?? 0);
       const sum = w.reduce((a, b) => a + b, 0);
-      if (sum <= 0) return list[Math.floor(r() * list.length)];
+      if (sum <= 0) return undefined; // nothing flows on (calls = 0, or every target is down)
       let x = r() * sum;
       for (let k = 0; k < list.length; k++) if ((x -= w[k]) <= 0) return list[k];
       return list[list.length - 1];
@@ -115,7 +109,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       if (tp.baseMs > 0) parts.net = tp.baseMs;
       if (tp.waitMs > 0) {
         const pw = erlangC(tp.c, tp.rho);
-        if (tp.rho >= 1) parts.queue = tp.waitMs * (0.5 + r()); // saturated: everyone waits about the cap
+        if (tp.rho >= 1) parts.queue = tp.waitMs * 0.5 - Math.log(1 - r()) * tp.waitMs * 0.5; // saturated: at least half the cap, then a tail (as mix.ts assumes)
         else if (pw > 0 && r() < pw) parts.queue = -Math.log(1 - r()) * (tp.waitMs / pw);
       }
       let work = lognormal(tp.svcMs, tp.cv);
@@ -123,9 +117,15 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       if (tp.pool) {
         // Node/Bun thread pool (bcrypt, zlib): its own M/M/c queue
         const pw = erlangC(tp.pool.c, tp.pool.rho);
-        if (tp.pool.rho >= 1) parts.queue = (parts.queue ?? 0) + tp.pool.waitMs * (0.5 + r());
+        if (tp.pool.rho >= 1) parts.queue = (parts.queue ?? 0) + tp.pool.waitMs * 0.5 - Math.log(1 - r()) * tp.pool.waitMs * 0.5;
         else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.pool.waitMs / pw);
         work += lognormal(tp.pool.svcMs, 0.2);
+      }
+      if (tp.conn) {
+        // waiting for a database connection: an M/M/c queue of its own
+        const pw = erlangC(tp.conn.c, tp.conn.rho);
+        if (tp.conn.rho >= 1) parts.queue = (parts.queue ?? 0) + tp.conn.waitMs * 0.5 - Math.log(1 - r()) * tp.conn.waitMs * 0.5;
+        else if (pw > 0 && r() < pw) parts.queue = (parts.queue ?? 0) - Math.log(1 - r()) * (tp.conn.waitMs / pw);
       }
       if (work > 0) parts.work = work;
       const busy = (parts.queue ?? 0) + work;
@@ -142,7 +142,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     // keeps pathological designs (deep chains, retries at every level) from freezing the page.
     let work = 0;
     const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string): { end: number; ok: boolean } => {
-      if (t0 >= deadline || ++work > MAX_HOPS) return { end: t0, ok: false };
+      if (++work > MAX_HOPS || t0 >= deadline) return { end: t0, ok: false };
       const node = byId.get(id)!;
       const st = res.nodes[id];
       const tp = st?.tail;
@@ -161,7 +161,15 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       const own = ownTime(tp);
       if (span) span.parts = own.parts;
       let t = t0 + own.total;
-      if (r() < tp.fail) return done(t, false, st.limited > 0 && st.dropped <= 0 ? '429' : 'overloaded');
+      if (r() < tp.fail) {
+        let x = r() * tp.fail;
+        let why = 'failed';
+        for (const c of tp.causes ?? []) if ((x -= c.p) <= 0) {
+          why = c.why;
+          break;
+        }
+        return done(t, false, why);
+      }
 
       const kind = role(id);
       const kids = (out.get(id) ?? []).filter((e) => !path.has(e.target));
@@ -173,6 +181,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         if (hit > 0 && r() < hit) return done(t, true, 'cache hit');
         if (!kids.length) return done(t, true);
         const e = pick(kids);
+        if (!e) return kind === 'source' ? done(t, true) : done(t, false, 'no healthy target');
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2;
         const res2 = visit(e.target, t + half, depth + 1, next, deadline);
         return done(res2.end + half, res2.ok);
@@ -194,10 +203,24 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       let ok = true;
       if (d.parallel) {
         let end = t;
-        for (const e of kids) for (let k = count(e); k > 0 && t < until && work <= MAX_HOPS; k--) {
-          const c = call(e, t);
-          end = Math.max(end, c.end);
-          ok &&= c.ok;
+        for (const e of kids) {
+          // each query needs its own connection: more than the pool holds run in waves
+          const target = byId.get(e.target)!;
+          const lanes = role(e.target) === 'database' && !target.data.managed ? Math.max(1, num(d.dbPool, 10)) : Infinity;
+          let left = count(e);
+          let tw = t;
+          while (left > 0 && tw < until && work <= MAX_HOPS) {
+            const wave = Math.min(lanes, left);
+            let we = tw;
+            for (let j = 0; j < wave && work <= MAX_HOPS; j++) {
+              const c = call(e, tw);
+              we = Math.max(we, c.end);
+              ok &&= c.ok;
+            }
+            left -= wave;
+            tw = we;
+          }
+          end = Math.max(end, tw);
         }
         t = end;
       } else {
@@ -225,28 +248,35 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     work = 0;
     const v = visit(src.id, 0, 0, new Set(), Infinity);
     spent += work;
-    return v;
+    return { ...v, cut: work > MAX_HOPS };
   };
   let spent = 0;
 
   const ms = new Float64Array(N);
   const okFlags = new Uint8Array(N);
+  const seedOf = new Uint32Array(N);
+  const stopAt = opts.budgetMs ? performance.now() + opts.budgetMs : Infinity;
+  let kept = 0;
+  let cut = 0;
   for (let i = 0; i < N; i++) {
     const v = run(i, null);
-    ms[i] = v.end;
-    okFlags[i] = v.ok ? 1 : 0;
-    if (spent > BUDGET && i >= 99) {
-      N = i + 1;
-      break;
+    if (v.cut) cut++;
+    else {
+      ms[kept] = v.end;
+      okFlags[kept] = v.ok ? 1 : 0;
+      seedOf[kept++] = i;
     }
+    if ((spent > BUDGET || (i % 50 === 49 && performance.now() > stopAt)) && i >= 99) break;
   }
+  N = kept;
+  if (!N) return null;
   const okIdx = [...Array(N).keys()].filter((i) => okFlags[i]).sort((a, b) => ms[a] - ms[b]);
   const okMs = okIdx.map((i) => ms[i]);
   const traceOf = (i: number | undefined): Trace | undefined => {
     if (i === undefined) return undefined;
     const spans: Span[] = [];
     perNode.clear(); // re-running records nodes again; per-node stats are rebuilt below anyway
-    const v = run(i, spans);
+    const v = run(seedOf[i], spans);
     return { ms: v.end, ok: v.ok, spans };
   };
 
@@ -279,6 +309,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
 
   return {
     n: N,
+    cut,
     okRate: okIdx.length / N,
     mean: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : NaN,
     p50: quantile(okMs, 0.5),
