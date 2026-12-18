@@ -11,24 +11,36 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --test src/**/*.test.ts",
-    "db:migrate": "node scripts/migrate.mjs"
+    "db:migrate": "node scripts/migrate.mjs",
+    "dev:vinext": "vite dev --port 3001",
+    "build:vinext": "vite build",
+    "start:vinext": "vite preview",
+    "deploy:vinext": "vinext-cloudflare deploy"
   },
   "engines": {
     "node": ">=22.18"
   },
   "dependencies": {
+    "@vinext/cloudflare": "^1.5.1",
     "@xyflow/react": "^13.1.0",
     "next": "^16.5.3",
     "pg": "^8.23.1",
     "pg-connection-string": "^2.14.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "react-server-dom-webpack": "^19.3.1",
+    "vinext": "^1.4.9"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.0",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "typescript": "^7.1.2"
+    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-rsc": "^0.5.41",
+    "cf": "^1.1.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }

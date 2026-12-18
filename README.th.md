@@ -51,7 +51,8 @@ repo นี้ตั้งใจให้เป็นตัวอย่างก
 - `docker-compose.yml` ขึ้น Postgres แล้วรัน migrate ครั้งเดียว ผ่านแล้วค่อยเปิดแอป
 - `scripts/migrate.mjs` รันไฟล์ SQL ใน `db/migrations/` ตามลำดับ ทีละ transaction และล็อกด้วย advisory lock กันสอง pod migrate พร้อมกัน
 - `k8s/` มี Namespace, Job สำหรับ migrate, Deployment ที่มี probe, resource limit และ security context, Service, Ingress, HPA, PodDisruptionBudget และ kustomization
-- `.github/workflows/ci.yml` ตรวจ type, รัน test, build ทุก PR, build image แบบมี cache, smoke test ด้วย compose และ push ขึ้น GHCR เมื่อ merge เข้า main
+- `vite.config.ts` กับ `cloudflare.config.ts` build แอปเดียวกันด้วย [vinext](https://github.com/cloudflare/vinext) (Next.js API บน Vite) แล้ว deploy เป็น Cloudflare Worker โดยไม่ต้องแก้โค้ด ส่วน Docker image ยังใช้ standalone build ของ Next ตามเดิม
+- `.github/workflows/ci.yml` ตรวจ type, รัน test, build ทั้งแบบ Next และแบบ Worker ทุก PR, build image แบบมี cache, smoke test ด้วย compose และ push ขึ้น GHCR เมื่อ merge เข้า main
 
 ```bash
 docker compose up --build
@@ -59,6 +60,19 @@ docker compose up --build
 cp k8s/secret.example.yaml k8s/secret.yaml   # ใส่ DATABASE_URL จริง (ไฟล์นี้ไม่ถูก commit)
 kubectl apply -k k8s/
 ```
+
+หรือไม่ใช้ container เลย เอาขึ้น Cloudflare:
+
+```bash
+npm run build:vinext    # ได้ Worker bundle ใน .cloudflare/
+npm run start:vinext    # ลองรันในเครื่องด้วย workerd (runtime เดียวกับ Workers)
+npx cf auth login       # ครั้งแรกครั้งเดียว
+npm run deploy:vinext
+```
+
+ทั้งสอง build อ่าน `next.config.ts` ไฟล์เดียวกัน standalone output จะเปิดเฉพาะใน Dockerfile (`NEXT_STANDALONE=1`) ไม่งั้น vinext จะพยายามสร้าง Node server ออกมาข้างๆ Worker ด้วย
+
+ตอนนี้ Worker ยังไม่ได้ต่อ database ปุ่ม Share เลยปิดไว้ ส่วนอื่นใช้ได้หมด ถ้าจะเปิดให้ต่อ Postgres ผ่าน Hyperdrive เพราะ Worker เก็บ connection pool ข้าม request แบบ pod ไม่ได้ Hyperdrive จะทำหน้าที่ pool ให้
 
 จุดที่น่าสังเกตคือ probe ของ Kubernetes เรียก `/api/health?live` ไม่ได้เช็ก database เพราะตัว simulator ทำงานได้โดยไม่ต้องมี database ถ้า database สะดุดแล้ว pod ถูก restart หรือถูกถอดออกจาก Service ทั้งหมด หน้าเว็บจะล่มไปด้วยโดยไม่จำเป็น ส่วน `/api/health` แบบเต็มยังใช้กับ compose, smoke test และ monitoring
 

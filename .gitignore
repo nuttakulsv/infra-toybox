@@ -8,3 +8,6 @@ next-env.d.ts
 certs/
 .DS_Store
 k8s/secret.yaml
+/dist/
+.vinext/
+.cloudflare/
