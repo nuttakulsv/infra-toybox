@@ -549,8 +549,8 @@ export function simulate(g: Graph, opts: { scale?: number; live?: Live } = {}): 
         for (const e of kids) {
           const ok = S[e.target].success;
           const retries = r === 'service' ? n(d, 'retries') : 0;
-          let amp = 0;
-          for (let k = 0; k <= retries; k++) amp += (1 - ok) ** k;
+          const q = 1 - ok; // 1 + q + q² + … + q^retries
+          const amp = q >= 1 ? retries + 1 : (1 - q ** (retries + 1)) / (1 - q);
           const f = served * calls(e) * amp;
           edgeFlow[e.id] += f;
           lam.set(e.target, lam.get(e.target)! + f);

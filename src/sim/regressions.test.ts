@@ -99,3 +99,17 @@ test('a rolled-back canary takes its cold pod with it', () => {
   assert.ok(!live.app.cold?.length, `cold ${live.app.cold}`);
   assert.ok(simulate(g, { live }).nodes.app.capacity > before * 0.95);
 });
+
+test('the worst fan-out a share link allows cannot freeze the tracer', () => {
+  // the sanitizer caps calls at 1000 and retries at 5: three levels of 1000-way fan-out into a dead service
+  const g = graph(
+    [['u', 'users', { rps: 10 }], ['a', 'go', { parallel: true, retries: 5 }], ['b', 'go', { parallel: true, retries: 5 }], ['c', 'go', { parallel: true, retries: 5 }], ['dead', 'go', { down: true }]],
+    [['u', 'a'], ['a', 'b', 1000], ['b', 'c', 1000], ['c', 'dead', 1000]],
+  );
+  const r = simulate(g);
+  const t0 = performance.now();
+  const t = traceTail(g, r)!;
+  assert.ok(performance.now() - t0 < 3000, `took ${(performance.now() - t0).toFixed(0)} ms`);
+  assert.ok(t.n >= 100 && t.n < 4000, `sampled ${t.n}`);
+  assert.equal(t.okRate, 0);
+});

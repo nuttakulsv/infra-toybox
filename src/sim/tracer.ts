@@ -65,11 +65,12 @@ export function erlangC(c: number, rho: number): number {
 }
 
 const MAX_HOPS = 5000; // node visits per sampled request
+const BUDGET = 500_000; // node visits per traceTail call; past it, stop sampling (keeping at least 100 requests)
 
 const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : NaN);
 
 export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: number } = {}): Tail | null {
-  const N = opts.n ?? 4000;
+  let N = opts.n ?? 4000;
   const seed = opts.seed ?? 42;
   const byId = new Map(g.nodes.map((x) => [x.id, x]));
   const role = (id: string) => KIND[byId.get(id)?.data.kind ?? '']?.role ?? 'external';
@@ -183,7 +184,7 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       const call = (e: SimEdge, at: number) => {
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2; // cross-AZ / cross-region: half out, half back
         let tt = at;
-        for (let a = 0; a <= retries && tt < until; a++) {
+        for (let a = 0; a <= retries && tt < until && work <= MAX_HOPS; a++) {
           const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined);
           tt = res2.end + half;
           if (res2.ok) return { end: tt, ok: true };
@@ -193,14 +194,14 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       let ok = true;
       if (d.parallel) {
         let end = t;
-        for (const e of kids) for (let k = count(e); k > 0 && t < until; k--) {
+        for (const e of kids) for (let k = count(e); k > 0 && t < until && work <= MAX_HOPS; k--) {
           const c = call(e, t);
           end = Math.max(end, c.end);
           ok &&= c.ok;
         }
         t = end;
       } else {
-        outer: for (const e of kids) for (let k = count(e); k > 0; k--) {
+        outer: for (const e of kids) for (let k = count(e); k > 0 && work <= MAX_HOPS; k--) {
           const c = call(e, t);
           t = c.end;
           if (!c.ok) {
@@ -222,8 +223,11 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       break;
     }
     work = 0;
-    return visit(src.id, 0, 0, new Set(), Infinity);
+    const v = visit(src.id, 0, 0, new Set(), Infinity);
+    spent += work;
+    return v;
   };
+  let spent = 0;
 
   const ms = new Float64Array(N);
   const okFlags = new Uint8Array(N);
@@ -231,6 +235,10 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     const v = run(i, null);
     ms[i] = v.end;
     okFlags[i] = v.ok ? 1 : 0;
+    if (spent > BUDGET && i >= 99) {
+      N = i + 1;
+      break;
+    }
   }
   const okIdx = [...Array(N).keys()].filter((i) => okFlags[i]).sort((a, b) => ms[a] - ms[b]);
   const okMs = okIdx.map((i) => ms[i]);
