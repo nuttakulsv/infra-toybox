@@ -208,12 +208,15 @@ function App() {
     // the first call only recomputes (settings or the selection changed); only the interval moves the clock
     const tick = (step = true) => {
       const dt = running && step ? (TICK_MS / 1000) * speed : 0;
+      // the traffic of the interval this tick covers, averaged every half second, so a fast-forward tick
+      // that spans a spike sends as much as the slow ticks would have
+      const steps = Math.max(1, Math.ceil(dt / 0.5));
+      let at = 0;
+      for (let i = 0; i < steps; i++) at += PATTERNS[pattern].at(clock.current + (dt * (i + 0.5)) / steps);
       clock.current += dt;
-      const r = simulate(g, { scale: traffic * PATTERNS[pattern].at(clock.current), live: liveRef.current, dt });
-      if (running) {
-        liveRef.current = advance(g, liveRef.current, r, dt);
-        setHistory((h) => [...h.slice(-119), { in: r.total.in, ok: r.total.ok, lat: r.total.latency }]);
-      }
+      const r = simulate(g, { scale: (traffic * at) / steps, live: liveRef.current, dt });
+      if (running) liveRef.current = advance(g, liveRef.current, r, dt);
+      if (dt > 0) setHistory((h) => [...h.slice(-119), { in: r.total.in, ok: r.total.ok, lat: r.total.latency }]);
       setRes(r);
       setLive(liveRef.current);
       const now = performance.now();
@@ -599,7 +602,7 @@ function App() {
                   <p className="muted small">Doubling specs doesn't move this one. Change the design instead: cache it, make fewer calls, or move work to a queue.</p>
                 )}
                 <button className="btn" onClick={() => setTraffic(Number((maxInfo.saturationRps / maxInfo.base).toPrecision(2)))}>Set traffic to that and watch</button>
-                <p className="muted small">Autoscaled services count at their HPA max. Change something (runtime, vCPU, workers, DB) and press again.</p>
+                <p className="muted small">Autoscaled services count at their HPA max when their CPU can reach the target (one that can't, never scales). Change something (runtime, vCPU, workers, DB) and press again.</p>
               </>
             )}
           </section>

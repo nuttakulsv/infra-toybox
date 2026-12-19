@@ -175,9 +175,9 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
     // deadline: once a caller has timed out, nothing below it matters for this request. The work cap
     // keeps pathological designs (deep chains, retries at every level) from freezing the page.
     let work = 0;
-    // `caller`: the service that looked in this cache, and fetches a miss itself (cache-aside)
-    // `missed`: this lookup already missed once; a retry after its fetch failed finds the key still missing
-    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string, caller?: TailParams, missed = false): { end: number; ok: boolean; miss?: boolean } => {
+    // `caller`: the service that looked in this cache over wire `via`, and fetches a miss itself (cache-aside)
+    type Caller = { tp: TailParams; via: string; retries: number };
+    const visit = (id: string, t0: number, depth: number, path: Set<string>, deadline: number, note?: string, caller?: Caller): { end: number; ok: boolean; miss?: boolean } => {
       if (++work > MAX_HOPS || t0 >= deadline) return { end: t0, ok: false };
       const node = byId.get(id)!;
       const st = res.nodes[id];
@@ -216,34 +216,52 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
       if (kind === 'queue') return done(t, true, 'enqueued, consumers run async');
       if (kind === 'router' || kind === 'cache' || kind === 'source') {
         const hit = kind === 'router' ? num(d.cacheHit) : kind === 'cache' ? num(d.hitRate) : 0;
-        if (hit > 0 && !missed && r() < hit) return done(t, true, 'cache hit');
+        if (hit > 0 && r() < hit) return done(t, true, 'cache hit');
         if (!kids.length) return done(t, true);
-        // (a miss is marked, so the caller's retry fetches again instead of looking again)
-        const tag = (x: { end: number; ok: boolean }) => (kind === 'cache' ? { ...x, miss: true } : x);
         const e = pick(kids);
         if (!e) return kind === 'source' ? done(t, true) : done(t, false, 'no healthy target');
+        const fw = kind === 'cache' && caller ? res.edges[`${caller.via}>${e.id}`] : undefined;
+        if (fw) {
+          // cache-aside: the caller fetches a miss itself, over its own wire to the source (its handshake, its
+          // refusals, its pool: misses in flight at once beyond the pool's size wait for a connection), and
+          // retries the fetch, not the lookup: the key is still missing. (Marked, so it doesn't look again.)
+          const fh = fw.hopMs / 2;
+          const L = caller!.tp.lanes?.[e.target];
+          const free = L !== undefined && L < 1000 ? lanesHeld(caller!.tp, e.target, L) : undefined;
+          let tt = t;
+          for (let a = 0; a <= caller!.retries && tt < deadline && work <= MAX_HOPS; a++) {
+            tt = connAt(caller!.tp, e.target, tt, deadline);
+            const w = fw.connect;
+            if (w && w.refuse > 0 && r() < w.refuse) {
+              tt += w.ms; // "too many clients": the attempt fails at once
+              continue;
+            }
+            if (w && w.p > 0 && r() < w.p) tt += w.ms;
+            const li = free ? free.indexOf(Math.min(...free)) : -1;
+            const res2 = visit(e.target, Math.max(tt, free ? free[li] : -Infinity) + fh, depth + 1, next, deadline, a ? `fetch retry ${a}` : 'fetch on a miss');
+            if (free) free[li] = res2.end + fh;
+            tt = res2.end + fh;
+            if (res2.end > deadline) return { ...done(deadline, false, 'fetch timed out'), miss: true };
+            if (res2.ok) return { ...done(tt, true, 'miss, fetched'), miss: true };
+          }
+          return { ...done(Math.min(tt, deadline), false, 'fetch failed'), miss: true };
+        }
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2;
         // a proxy gives up on its upstream after its connect timeout (a dead machine) or read timeout: 504
         const T = kind === 'router' ? PROXY_MS[String(d.kind)] : undefined;
         const lim = T ? Math.min(deadline, t + (res.nodes[e.target]?.silent ? T[0] : T[1])) : deadline;
-        // a miss fetched by a service with parallel calls takes one of its pool's connections: misses in flight
-        // at once beyond the pool's size wait for one to come back
-        const L = kind === 'cache' && caller ? caller.lanes?.[e.target] : undefined;
-        const free = L !== undefined && L < 1000 ? lanesHeld(caller!, e.target, L) : undefined;
-        const li = free ? free.indexOf(Math.min(...free)) : -1;
-        const res2 = visit(e.target, Math.max(kind === 'cache' ? connAt(caller, e.target, t, deadline) : t, free ? free[li] : -Infinity) + half, depth + 1, next, lim);
-        if (free) free[li] = res2.end + half;
+        const res2 = visit(e.target, t + half, depth + 1, next, lim);
         if (res2.end > lim || (!res2.ok && res2.end >= lim)) { // late, or nothing answered before the limit
           // nothing answered the connect: nginx and ingress-nginx try another upstream that does answer
           const alt = T && NEXT_UPSTREAM.has(String(d.kind)) && d.algorithm !== 'path' && res.nodes[e.target]?.silent ? pick(kids.filter((k) => !res.nodes[k.target]?.silent)) : undefined;
-          if (!alt) return tag(done(lim + half, false, 'upstream timed out (504)'));
+          if (!alt) return done(lim + half, false, 'upstream timed out (504)');
           const half2 = (res.edges[alt.id]?.hopMs ?? 0) / 2;
           const lim2 = Math.min(deadline, lim + half + T![1]);
           const res3 = visit(alt.target, lim + half + half2, depth + 1, next, lim2);
           if (res3.end > lim2) return done(lim2 + half2, false, 'upstream timed out (504)');
           return done(res3.end + half2, res3.ok);
         }
-        return tag(done(res2.end + half, res2.ok));
+        return done(res2.end + half, res2.ok);
       }
       // services (and anything else that calls on): every outgoing edge, N calls each
       const retries = kind === 'service' ? num(d.retries) : 0;
@@ -253,7 +271,6 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
         const half = (res.edges[e.id]?.hopMs ?? 0) / 2; // cross-AZ / cross-region: half out, half back
         let tt = at;
         const wire = res.edges[e.id]?.connect; // opening a connection first, or being refused one
-        let missed = false;
         for (let a = 0; a <= retries && tt < until && work <= MAX_HOPS; a++) {
           tt = connAt(tp, e.target, tt, until);
           if (wire && wire.refuse > 0 && r() < wire.refuse) {
@@ -261,10 +278,10 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
             continue;
           }
           if (wire && wire.p > 0 && r() < wire.p) tt += wire.ms;
-          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined, tp, missed);
+          const res2 = visit(e.target, tt + half, depth + 1, next, until, a ? `retry ${a}` : undefined, { tp, via: e.id, retries });
           tt = res2.end + half;
           if (res2.ok) return { end: tt, ok: true };
-          missed ||= !!res2.miss;
+          if (res2.miss) break; // the fetch made its own retries
         }
         return { end: tt, ok: false };
       };
@@ -286,13 +303,18 @@ export function traceTail(g: Graph, res: SimResult, opts: { n?: number; seed?: n
           queues.set(e.target, list);
         }
         let end = t;
-        for (const [target, list] of queues) {
+        // queries first: they start now and hold their connections until they come back, so a cache miss
+        // that comes back wanting one of the same pool's connections waits for it
+        const pooled = (id: string) => (tp.lanes?.[id] ?? Infinity) < 1000;
+        for (const [target, list] of [...queues].sort(([a], [b]) => Number(pooled(b)) - Number(pooled(a)))) {
           const lanes = tp.lanes?.[target] ?? Infinity;
+          const free = pooled(target) ? lanesHeld(tp, target, lanes) : undefined;
           let tw = t;
           for (let i = 0; i < list.length && tw < until && work <= MAX_HOPS; i += lanes) {
             let we = tw;
             for (let j = i; j < Math.min(list.length, i + lanes) && work <= MAX_HOPS; j++) {
               const c = call(list[j], tw);
+              if (free) free[j - i] = c.end;
               we = Math.max(we, c.end);
               ok &&= c.ok;
             }

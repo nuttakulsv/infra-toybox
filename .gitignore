@@ -12,3 +12,5 @@ k8s/fullstack/secret.yaml
 /dist/
 .vinext/
 .cloudflare/
+.dev.vars*
+.wrangler/
